@@ -1429,6 +1429,316 @@ fn dsh_fixture_parses_default_compressed_usage() {
 }
 
 #[test]
+fn antigravity_fixture_parses_usage_and_reconciles_cache() {
+  let fixture_file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("tests/fixtures/antigravity/brain/session-fixture/.system_generated/logs/transcript.jsonl");
+  let antigravity_home = temp_cache_home("antigravity-home");
+  let live_transcript = antigravity_home
+    .join("brain")
+    .join("session-fixture")
+    .join(".system_generated")
+    .join("logs")
+    .join("transcript.jsonl");
+  std::fs::create_dir_all(live_transcript.parent().unwrap()).expect("create transcript dir");
+  std::fs::copy(&fixture_file, &live_transcript).expect("copy fixture transcript");
+
+  let cache_home = temp_cache_home("antigravity");
+
+  // First run populates the SQLite usage cache via $ANTIGRAVITY_HOME discovery.
+  let out = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .env("ANTIGRAVITY_HOME", &antigravity_home)
+    .args(["--source", "antigravity", "--format", "json"])
+    .output()
+    .expect("run antigravity initial parse");
+  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+  // Second run hits the warm cache via --antigravity-dir and preserves identical JSON output.
+  let cached_out = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .args([
+      "--source",
+      "antigravity",
+      "--antigravity-dir",
+      antigravity_home.join("brain").to_str().unwrap(),
+      "--format",
+      "json",
+    ])
+    .output()
+    .expect("run antigravity cached parse");
+  assert!(
+    cached_out.status.success(),
+    "stderr: {}",
+    String::from_utf8_lossy(&cached_out.stderr)
+  );
+  assert_eq!(
+    out.stdout, cached_out.stdout,
+    "warm-cache JSON must match initial parse"
+  );
+
+  let verbose_cached = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .env("ANTIGRAVITY_HOME", &antigravity_home)
+    .args(["--source", "antigravity", "--no-color", "--verbose"])
+    .output()
+    .expect("run antigravity verbose cached check");
+  assert!(
+    verbose_cached.status.success(),
+    "stderr: {}",
+    String::from_utf8_lossy(&verbose_cached.stderr)
+  );
+  let cached_stderr = String::from_utf8_lossy(&verbose_cached.stderr);
+  assert!(
+    cached_stderr.contains("antigravity: 1 files, 1 cached, 0 added, 0 updated"),
+    "stderr: {cached_stderr}"
+  );
+
+  let value: serde_json::Value = serde_json::from_slice(&cached_out.stdout).expect("valid json");
+  let rows = value.as_array().expect("JSON rows");
+  assert_eq!(rows.len(), 1);
+  let row = &rows[0];
+  assert_eq!(row["keys"]["source"], "antigravity");
+  assert_eq!(row["keys"]["model"], "gemini-4-carbon");
+  // prompt = 400+200+100+300 = 1000; cache_read = 1600+2000+2200+500 = 6300; display input = 7300.
+  assert_eq!(row["input"], 7300);
+  assert_eq!(row["cache_read"], 6300);
+  assert_eq!(row["output"], 400);
+  assert_eq!(row["total"], 7700);
+  assert_eq!(row["calls"], 4);
+  assert_eq!(row["rounds"], 2);
+  assert_eq!(row["sessions"], 1);
+  assert!(
+    row["cost"].as_f64().unwrap() > 0.0,
+    "expected priced gemini-4-carbon row"
+  );
+
+  // Appending a new step reconciles the existing session incrementally.
+  let mut appended = std::fs::read_to_string(&live_transcript).expect("read transcript");
+  appended.push_str(
+    r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-20T09:02:20Z","model":"gemini-4-carbon-high","input_tokens":100,"cache_read_tokens":200,"output_tokens":30}"#,
+  );
+  appended.push('\n');
+  std::fs::write(&live_transcript, appended).expect("append step");
+
+  let updated_out = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .env("ANTIGRAVITY_HOME", &antigravity_home)
+    .args(["--source", "antigravity", "--format", "json"])
+    .output()
+    .expect("run antigravity updated parse");
+  let _ = std::fs::remove_dir_all(antigravity_home);
+  let _ = std::fs::remove_dir_all(cache_home);
+  assert!(
+    updated_out.status.success(),
+    "stderr: {}",
+    String::from_utf8_lossy(&updated_out.stderr)
+  );
+  let updated_rows: serde_json::Value = serde_json::from_slice(&updated_out.stdout).expect("valid json");
+  let updated = &updated_rows.as_array().expect("rows")[0];
+  assert_eq!(updated["input"], 7600);
+  assert_eq!(updated["output"], 430);
+  assert_eq!(updated["total"], 8030);
+  assert_eq!(updated["calls"], 5);
+  assert_eq!(updated["rounds"], 2);
+}
+
+#[test]
+fn hermes_sqlite_parses_multi_profile_and_refreshes_on_wal_updates() {
+  let root = temp_cache_home("hermes-home");
+  let cache_home = temp_cache_home("hermes-cache");
+  let profile_dir = root.join("profiles").join("work");
+  let snapshot_dir = root.join("state-snapshots").join("backup");
+  std::fs::create_dir_all(&profile_dir).expect("create profile dir");
+  std::fs::create_dir_all(&snapshot_dir).expect("create snapshot dir");
+
+  let root_db = root.join("state.db");
+  let profile_db = profile_dir.join("state.db");
+  let snapshot_db = snapshot_dir.join("state.db");
+
+  let root_conn = rusqlite::Connection::open(&root_db).expect("open root state.db");
+  root_conn
+    .execute_batch(
+      "
+      PRAGMA journal_mode=WAL;
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        model TEXT,
+        parent_session_id TEXT,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        cwd TEXT,
+        billing_provider TEXT,
+        title TEXT,
+        api_call_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        cache_write_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0,
+        estimated_cost_usd REAL,
+        actual_cost_usd REAL
+      );
+      CREATE TABLE session_model_usage (
+        session_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        billing_provider TEXT NOT NULL DEFAULT '',
+        billing_base_url TEXT NOT NULL DEFAULT '',
+        billing_mode TEXT NOT NULL DEFAULT '',
+        task TEXT NOT NULL DEFAULT '',
+        api_call_count INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        actual_cost_usd REAL NOT NULL DEFAULT 0,
+        first_seen REAL,
+        last_seen REAL
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        timestamp REAL NOT NULL
+      );
+      INSERT INTO sessions VALUES (
+        'root-1', 'tui', 'openai/gpt-6.2-sol', NULL, 1785000000.0, 1785000100.0,
+        '/workspace/alpha', 'openrouter', 'Alpha task', 2, 1000, 300, 500, 0, 100, 0.01, NULL
+      );
+      INSERT INTO messages (session_id, role, timestamp) VALUES
+        ('root-1', 'user', 1785000001.0),
+        ('root-1', 'user', 1785000050.0);
+      INSERT INTO session_model_usage VALUES (
+        'root-1', 'openai/gpt-6.2-sol', 'openrouter', '', '', '',
+        2, 1000, 300, 500, 0, 100, 0.01, 0.0, 1785000002.0, 1785000090.0
+      );
+      ",
+    )
+    .expect("seed root db");
+
+  {
+    let profile_conn = rusqlite::Connection::open(&profile_db).expect("open profile state.db");
+    profile_conn
+      .execute_batch(
+        "
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          model TEXT,
+          parent_session_id TEXT,
+          started_at REAL NOT NULL,
+          api_call_count INTEGER DEFAULT 0,
+          input_tokens INTEGER DEFAULT 0,
+          output_tokens INTEGER DEFAULT 0,
+          cache_read_tokens INTEGER DEFAULT 0,
+          cache_write_tokens INTEGER DEFAULT 0,
+          reasoning_tokens INTEGER DEFAULT 0,
+          billing_provider TEXT
+        );
+        INSERT INTO sessions VALUES (
+          'sub-1', 'subagent', 'openai/gpt-6.2-sol', 'root-1', 1785000200.0,
+          1, 400, 120, 0, 0, 20, 'openrouter'
+        );
+        ",
+      )
+      .expect("seed profile db");
+  }
+
+  // Backup snapshot database must never be counted.
+  std::fs::copy(&profile_db, &snapshot_db).expect("copy backup snapshot db");
+
+  let first = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .env("HERMES_HOME", &root)
+    .args(["--source", "hermes", "--format", "json"])
+    .output()
+    .expect("run initial hermes report");
+  assert!(
+    first.status.success(),
+    "stderr: {}",
+    String::from_utf8_lossy(&first.stderr)
+  );
+  let first_rows: serde_json::Value = serde_json::from_slice(&first.stdout).expect("valid json");
+  let row = &first_rows.as_array().expect("rows")[0];
+  assert_eq!(row["keys"]["source"], "hermes");
+  assert_eq!(row["keys"]["model"], "gpt-6.2-sol");
+  assert_eq!(row["input"], 1900);
+  assert_eq!(row["output"], 420);
+  assert_eq!(row["reasoning"], 120);
+  assert_eq!(row["cache_read"], 500);
+  assert_eq!(row["total"], 2320);
+  assert_eq!(row["calls"], 3);
+  assert_eq!(row["rounds"], 3);
+  assert_eq!(row["root_sessions"], 1);
+  assert_eq!(row["sub_agent_sessions"], 1);
+  assert_eq!(row["sessions"], 2);
+
+  // Append usage strictly inside SQLite's WAL without closing `root_conn`, and
+  // verify WAL-aware cache stamps invalidate and refresh the report.
+  root_conn
+    .execute(
+      "UPDATE session_model_usage SET api_call_count = 3, input_tokens = 1500 WHERE session_id = 'root-1'",
+      [],
+    )
+    .expect("update wal");
+
+  let second = Command::new(bin())
+    .env("XDG_CACHE_HOME", &cache_home)
+    .args([
+      "--source",
+      "hermes",
+      "--hermes-dir",
+      root.to_str().unwrap(),
+      "--format",
+      "json",
+    ])
+    .output()
+    .expect("run updated hermes report");
+  drop(root_conn);
+  let _ = std::fs::remove_dir_all(root);
+  let _ = std::fs::remove_dir_all(cache_home);
+
+  assert!(
+    second.status.success(),
+    "stderr: {}",
+    String::from_utf8_lossy(&second.stderr)
+  );
+  let second_rows: serde_json::Value = serde_json::from_slice(&second.stdout).expect("valid json");
+  let updated = &second_rows.as_array().expect("rows")[0];
+  assert_eq!(updated["input"], 2400);
+  assert_eq!(updated["calls"], 4);
+}
+
+#[test]
+fn config_round_trips_antigravity_and_hermes_dirs() {
+  let (config_path, config_dir) = temp_config_file("config-antigravity-hermes", "");
+  let out = Command::new(bin())
+    .args([
+      "--config",
+      config_path.to_str().unwrap(),
+      "config",
+      "args",
+      "--",
+      "--antigravity-dir /workspace/ag/brain --hermes-dir /workspace/hermes",
+    ])
+    .output()
+    .expect("save source dirs to config");
+  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+  let contents = std::fs::read_to_string(&config_path).expect("read saved config");
+  let _ = std::fs::remove_dir_all(config_dir);
+  assert!(
+    contents.contains("antigravity-dir = \"/workspace/ag/brain\""),
+    "config: {contents}"
+  );
+  assert!(
+    contents.contains("hermes-dir = \"/workspace/hermes\""),
+    "config: {contents}"
+  );
+}
+
+#[test]
 fn codex_fixture_reports_response_item_bytes() {
   let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/sessions");
   let (mut cmd, cache_home) = isolated_cmd("codex-bytes");

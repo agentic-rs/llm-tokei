@@ -263,7 +263,7 @@ pub struct Args {
   #[arg(long, help_heading = "Filters", global = true)]
   pub cwd: Option<String>,
 
-  /// Comma-separated source list: codex,opencode,claude,copilot,copilot-cli,pi-agent,dsh (default: all).
+  /// Comma-separated source list: codex,opencode,claude,copilot,copilot-cli,pi-agent,dsh,antigravity,hermes (default: all).
   #[arg(long, value_delimiter = ',', help_heading = "Sources", global = true)]
   pub source: Option<Vec<String>>,
 
@@ -296,6 +296,14 @@ pub struct Args {
   /// Override DeepSeek Harness sessions root (default: $DSH_HOME/sessions or ~/.dsh/sessions).
   #[arg(long, help_heading = "Sources", global = true)]
   pub dsh_dir: Option<PathBuf>,
+
+  /// Override Antigravity conversations root (default: $ANTIGRAVITY_HOME/brain or ~/.gemini/antigravity/brain).
+  #[arg(long, help_heading = "Sources", global = true)]
+  pub antigravity_dir: Option<PathBuf>,
+
+  /// Override Hermes home directory or state.db path (default: $HERMES_HOME or ~/.hermes).
+  #[arg(long, help_heading = "Sources", global = true)]
+  pub hermes_dir: Option<PathBuf>,
 
   /// Override/extend pricing table (JSON file).
   #[arg(long, help_heading = "Pricing", global = true)]

@@ -312,8 +312,8 @@ for one run.
 
 Config keys mirror the main CLI flags using kebab-case names inside sections, for
 example `grouping.date-bucket`, `table.table-width`, `output.cost-per`,
-`sources.codex-dir`, `sources.copilot-cli-dir`, `sources.pi-agent-dir`, and
-`sources.dsh-dir`.
+`sources.codex-dir`, `sources.copilot-cli-dir`, `sources.pi-agent-dir`,
+`sources.dsh-dir`, `sources.antigravity-dir`, and `sources.hermes-dir`.
 Subcommand-specific options are not read from config.
 
 ## Pricing
@@ -592,6 +592,57 @@ without a committed assistant message remains countable. DSH reports uncached
 input separately from cache traffic. Its output count includes reasoning, so
 `llm-tokei` separates `reasoningTokens` from visible completion without adding
 it to the total twice.
+
+### Antigravity
+
+Default root:
+
+```text
+$ANTIGRAVITY_HOME/brain or ~/.gemini/antigravity/brain
+```
+
+Override:
+
+```sh
+llm-tokei --source antigravity --antigravity-dir /path/to/brain
+```
+
+Antigravity stores per-conversation logs at
+`<conversation-id>/.system_generated/logs/transcript.jsonl` alongside
+`transcript_full.jsonl` and fixed-size `chunks/` shards. `llm-tokei` reads only
+the compact `transcript.jsonl` files so turns are counted once.
+
+`PLANNER_RESPONSE` steps provide uncached `input_tokens`, `cache_read_tokens`,
+and `output_tokens`. `CHECKPOINT` steps with non-zero token counts are recorded
+as compaction calls. Reasoning-effort suffixes such as `-high`, `-medium`, and
+`-tiered-xhigh` are split into `mode` so reports group and price by canonical
+model name.
+
+### Hermes
+
+Default root:
+
+```text
+$HERMES_HOME or ~/.hermes
+```
+
+Override:
+
+```sh
+llm-tokei --source hermes --hermes-dir /path/to/hermes
+```
+
+Hermes stores session state in `<root>/state.db` and named profiles under
+`<root>/profiles/<profile>/state.db`. Pre-update backup snapshots and auxiliary
+databases (`kanban.db`, `projects.db`, `cron/executions.db`) are skipped. All
+SQLite connections are opened read-only and cached with WAL-aware stamps.
+
+Per-model usage is read from `session_model_usage` and joined with `sessions`
+metadata (including sub-agent parent links and working directories), falling
+back to `sessions` aggregates when `session_model_usage` has no rows for a
+session. Hermes includes `reasoning_tokens` inside `output_tokens`, so
+`llm-tokei` separates reasoning from visible completion without counting it
+twice.
 
 ## Cache
 

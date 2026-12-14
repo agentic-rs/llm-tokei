@@ -23,14 +23,14 @@ llm-tokei --cost-per provider --cost official --month -h
 
 ## Why Use It
 
-- **One report across agents**: Codex CLI, OpenCode, Claude Code, GitHub Copilot Chat, GitHub Copilot CLI, Pi Agent, and DeepSeek Harness.
+- **One report across agents**: Codex CLI, OpenCode, Claude Code, GitHub Copilot Chat, GitHub Copilot CLI, Pi Agent, DeepSeek Harness, Antigravity, and Hermes.
 - **Useful default table**: grouped by source and model, with cost columns included.
 - **Time windows that match how people ask**: `--24h`, `--7d`, `--1m`, `--today`, `--week`, `--month`.
 - **Activity at a glance**: hourly and daily plots for short windows, plus GitHub-style heatmaps for longer ones.
 - **Cost visibility**: bundled timestamp-aware price history works offline; `llm-tokei update` refreshes it.
 - **Table and automation output**: readable terminal tables or stable JSON for scripts.
 - **Replayable transcripts**: dump Codex and Copilot sessions into JSONL message streams.
-- **Safe local reads**: parses local files and opens OpenCode's SQLite database read-only.
+- **Safe local reads**: parses local files and opens OpenCode and Hermes SQLite databases read-only.
 
 ## Activity Graphs
 
@@ -126,6 +126,8 @@ llm-tokei dump --copilot --out ./sessions-jsonl
 | GitHub Copilot CLI | `~/.copilot/session-state` |
 | Pi Agent | `~/.pi/agent/sessions` |
 | DeepSeek Harness (`dsh`) | `$DSH_HOME/sessions` or `~/.dsh/sessions` |
+| Antigravity | `$ANTIGRAVITY_HOME/brain` or `~/.gemini/antigravity/brain` |
+| Hermes | `$HERMES_HOME` or `~/.hermes` (`state.db` and `profiles/*/state.db`) |
 
 Use `--source` and source path flags to narrow or override discovery.
 
@@ -136,6 +138,14 @@ curated search payload and summary metadata.
 DeepSeek Harness support reads its default Zstandard-compressed session logs
 and diagnostic plaintext JSONL logs. Usage samples are deduplicated using
 DSH's last-sample-per-step semantics.
+
+Antigravity support reads compact conversation `transcript.jsonl` logs while
+skipping chunked and uncompacted duplicate copies, normalizing planner
+reasoning-effort suffixes onto canonical model names.
+
+Hermes support opens the default and named-profile `state.db` SQLite files
+read-only with WAL-aware cache stamps, separating `reasoning_tokens` from
+`output_tokens` without double-counting.
 
 ## Learn More
 

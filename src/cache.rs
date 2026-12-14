@@ -1076,6 +1076,8 @@ fn row_to_record(row: &rusqlite::Row<'_>, source_str: &str, ts_str: &str) -> Usa
     "copilot-cli" => Source::CopilotCli,
     "pi-agent" => Source::PiAgent,
     "dsh" => Source::Dsh,
+    "antigravity" => Source::Antigravity,
+    "hermes" => Source::Hermes,
     _ => Source::Codex,
   };
   let ts = DateTime::parse_from_rfc3339(ts_str)
