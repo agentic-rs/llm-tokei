@@ -297,7 +297,7 @@ pub struct Args {
   #[arg(long, help_heading = "Sources", global = true)]
   pub dsh_dir: Option<PathBuf>,
 
-  /// Override Antigravity conversations root (default: $ANTIGRAVITY_HOME/brain or ~/.gemini/antigravity/brain).
+  /// Scan only this Antigravity conversations directory instead of the default Desktop and CLI roots.
   #[arg(long, help_heading = "Sources", global = true)]
   pub antigravity_dir: Option<PathBuf>,
 

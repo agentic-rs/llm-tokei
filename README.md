@@ -126,7 +126,7 @@ llm-tokei dump --copilot --out ./sessions-jsonl
 | GitHub Copilot CLI | `~/.copilot/session-state` |
 | Pi Agent | `~/.pi/agent/sessions` |
 | DeepSeek Harness (`dsh`) | `$DSH_HOME/sessions` or `~/.dsh/sessions` |
-| Antigravity | `$ANTIGRAVITY_HOME/brain` or `~/.gemini/antigravity/brain` |
+| Antigravity | `$ANTIGRAVITY_HOME/brain`, or `~/.gemini/antigravity/brain` and `~/.gemini/antigravity-cli/brain` |
 | Hermes | `$HERMES_HOME` or `~/.hermes` (`state.db` and `profiles/*/state.db`) |
 
 Use `--source` and source path flags to narrow or override discovery.
@@ -139,9 +139,10 @@ DeepSeek Harness support reads its default Zstandard-compressed session logs
 and diagnostic plaintext JSONL logs. Usage samples are deduplicated using
 DSH's last-sample-per-step semantics.
 
-Antigravity support reads compact conversation `transcript.jsonl` logs while
+Antigravity support reads compact Desktop and CLI `transcript.jsonl` logs while
 skipping chunked and uncompacted duplicate copies, normalizing planner
-reasoning-effort suffixes onto canonical model names.
+reasoning-effort suffixes, and joining workspace paths and sub-agent lineage
+from `conversation_summaries.db` when available.
 
 Hermes support opens the default and named-profile `state.db` SQLite files
 read-only with WAL-aware cache stamps, separating `reasoning_tokens` from

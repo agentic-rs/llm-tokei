@@ -37,9 +37,16 @@ use crate::format::{
 use crate::model::{ParsedUsageFile, UsageRecord};
 use crate::pricing::{update_cached_prices, PricingTable};
 use crate::sources::{
-  antigravity::AntigravitySource, claude::ClaudeSource, codex::CodexSource, copilot::CopilotSource,
-  copilot_cli::CopilotCliSource, dsh::DshSource, hermes::HermesSource, opencode::OpenCodeSource,
-  pi_agent::PiAgentSource, UsageSource,
+  antigravity::{apply_summaries, AntigravitySource},
+  claude::ClaudeSource,
+  codex::CodexSource,
+  copilot::CopilotSource,
+  copilot_cli::CopilotCliSource,
+  dsh::DshSource,
+  hermes::HermesSource,
+  opencode::OpenCodeSource,
+  pi_agent::PiAgentSource,
+  UsageSource,
 };
 use crate::tips::tip_for_hour;
 
@@ -321,28 +328,28 @@ fn main() -> Result<()> {
   }
 
   if want.iter().any(|s| s == "antigravity") {
-    let path = args.antigravity_dir.clone().or_else(AntigravitySource::default_path);
-    if let Some(path) = path {
-      let source = AntigravitySource::new(path);
+    if let Some(source) = AntigravitySource::from_override(args.antigravity_dir.clone()) {
+      let summaries = source.load_summaries();
       let progress = ProcessingProgress::new(args.format, args.verbose);
       let result = if let Some(cache) = cache.as_mut() {
         collect_one_record_source_with_cache(
           cache,
           "antigravity",
           source.discover_files(),
-          AntigravitySource::parse_cache_file,
+          |path| AntigravitySource::parse_cache_file_with_summaries(path, &summaries),
           progress,
         )
       } else {
         collect_one_record_source_direct(
           "antigravity",
           source.discover_files(),
-          AntigravitySource::parse_file,
+          |path| AntigravitySource::parse_file_with_summaries(path, &summaries),
           progress,
         )
       };
       match result {
         Ok((mut records, stats)) => {
+          apply_summaries(&mut records, &summaries);
           if args.verbose {
             eprintln!("{}", format_cache_stats("antigravity", "files", &stats));
           }

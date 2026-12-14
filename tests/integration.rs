@@ -1543,6 +1543,125 @@ fn antigravity_fixture_parses_usage_and_reconciles_cache() {
 }
 
 #[test]
+fn antigravity_default_discovery_scans_desktop_and_cli_roots_with_summaries() {
+  let fake_home = temp_cache_home("antigravity-dual-home");
+  let cache_home = temp_cache_home("antigravity-dual-cache");
+  let app_dir = fake_home.join(".gemini").join("antigravity");
+  let cli_dir = fake_home.join(".gemini").join("antigravity-cli");
+
+  let app_transcript = app_dir
+    .join("brain")
+    .join("root-conv")
+    .join(".system_generated")
+    .join("logs")
+    .join("transcript.jsonl");
+  let sub_transcript = app_dir
+    .join("brain")
+    .join("sub-conv")
+    .join(".system_generated")
+    .join("logs")
+    .join("transcript.jsonl");
+  let cli_transcript = cli_dir
+    .join("brain")
+    .join("cli-conv")
+    .join(".system_generated")
+    .join("logs")
+    .join("transcript.jsonl");
+
+  std::fs::create_dir_all(app_transcript.parent().unwrap()).expect("create app logs");
+  std::fs::create_dir_all(sub_transcript.parent().unwrap()).expect("create sub logs");
+  std::fs::create_dir_all(cli_transcript.parent().unwrap()).expect("create cli logs");
+
+  std::fs::write(
+    &app_transcript,
+    r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-21T10:00:00Z","model":"gemini-4-carbon-high","input_tokens":300,"cache_read_tokens":700,"output_tokens":60}"#,
+  )
+  .expect("write app transcript");
+  std::fs::write(
+    &sub_transcript,
+    r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-21T10:01:00Z","model":"gemini-4-carbon-high","input_tokens":100,"cache_read_tokens":400,"output_tokens":40}"#,
+  )
+  .expect("write sub transcript");
+  std::fs::write(
+    &cli_transcript,
+    r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-21T10:02:00Z","model":"gemini-4-carbon-high","input_tokens":200,"cache_read_tokens":300,"output_tokens":50}"#,
+  )
+  .expect("write cli transcript");
+
+  {
+    let conn = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).expect("open app summaries db");
+    conn
+      .execute_batch(
+        "
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          workspace_uris TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          agent_name TEXT
+        );
+        INSERT INTO conversation_summaries VALUES
+          ('root-conv', 'Main task', '[\"file:///workspace/alpha\"]', NULL, 0, NULL),
+          ('sub-conv', 'Worker task', '[\"file:///workspace/alpha\"]', 'root-conv', 1, 'research');
+        ",
+      )
+      .expect("seed app summaries");
+  }
+  {
+    let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).expect("open cli summaries db");
+    conn
+      .execute_batch(
+        "
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          workspace_uris TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          agent_name TEXT
+        );
+        INSERT INTO conversation_summaries VALUES
+          ('cli-conv', 'CLI task', '[\"file:///workspace/alpha\"]', NULL, 0, NULL);
+        ",
+      )
+      .expect("seed cli summaries");
+  }
+
+  let out = Command::new(bin())
+    .env("HOME", &fake_home)
+    .env_remove("ANTIGRAVITY_HOME")
+    .env("XDG_CACHE_HOME", &cache_home)
+    .args([
+      "--source",
+      "antigravity",
+      "--group-by",
+      "project,model",
+      "--format",
+      "json",
+    ])
+    .output()
+    .expect("run dual-root antigravity report");
+  let _ = std::fs::remove_dir_all(fake_home);
+  let _ = std::fs::remove_dir_all(cache_home);
+  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+  let rows: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+  let arr = rows.as_array().expect("rows");
+  assert_eq!(arr.len(), 1);
+  let row = &arr[0];
+  assert_eq!(row["keys"]["project"], "alpha");
+  assert_eq!(row["keys"]["model"], "gemini-4-carbon");
+  assert_eq!(row["input"], 2000);
+  assert_eq!(row["output"], 150);
+  assert_eq!(row["total"], 2150);
+  assert_eq!(row["calls"], 3);
+  assert_eq!(row["root_sessions"], 2);
+  assert_eq!(row["sub_agent_sessions"], 1);
+  assert_eq!(row["sessions"], 3);
+}
+
+#[test]
 fn hermes_sqlite_parses_multi_profile_and_refreshes_on_wal_updates() {
   let root = temp_cache_home("hermes-home");
   let cache_home = temp_cache_home("hermes-cache");

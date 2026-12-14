@@ -595,13 +595,15 @@ it to the total twice.
 
 ### Antigravity
 
-Default root:
+Default roots (with Desktop and CLI directories scanned when `ANTIGRAVITY_HOME` is unset):
 
 ```text
-$ANTIGRAVITY_HOME/brain or ~/.gemini/antigravity/brain
+$ANTIGRAVITY_HOME/brain
+~/.gemini/antigravity/brain
+~/.gemini/antigravity-cli/brain
 ```
 
-Override:
+Use `--antigravity-dir` to scan a single directory:
 
 ```sh
 llm-tokei --source antigravity --antigravity-dir /path/to/brain
@@ -610,7 +612,9 @@ llm-tokei --source antigravity --antigravity-dir /path/to/brain
 Antigravity stores per-conversation logs at
 `<conversation-id>/.system_generated/logs/transcript.jsonl` alongside
 `transcript_full.jsonl` and fixed-size `chunks/` shards. `llm-tokei` reads only
-the compact `transcript.jsonl` files so turns are counted once.
+the compact `transcript.jsonl` files so turns are counted once. When a sibling
+`conversation_summaries.db` is present, it is opened read-only to attach
+workspace paths, session titles, and sub-agent parent links.
 
 `PLANNER_RESPONSE` steps provide uncached `input_tokens`, `cache_read_tokens`,
 and `output_tokens`. `CHECKPOINT` steps with non-zero token counts are recorded
