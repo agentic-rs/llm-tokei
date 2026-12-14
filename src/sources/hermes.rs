@@ -72,7 +72,7 @@ impl HermesSource {
       return Ok(ParsedUsageFile::new(true, Vec::new()));
     }
 
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
       .with_context(|| format!("opening Hermes state database {}", path.display()))?;
     let _ = conn.busy_timeout(Duration::from_millis(1000));
 
@@ -86,7 +86,6 @@ impl HermesSource {
     let mut complete = true;
     let mut records = Vec::new();
     let mut covered_sessions = HashSet::new();
-    let mut rounds_assigned = HashSet::new();
 
     if table_exists(&conn, "session_model_usage")? {
       let cols = table_columns(&conn, "session_model_usage")?;
@@ -178,15 +177,6 @@ impl HermesSource {
 
         let meta = sessions.get(&row.session_id);
         let is_compaction = row.task == "compression";
-        let rounds = if !is_compaction && rounds_assigned.insert(row.session_id.clone()) {
-          user_rounds
-            .get(&row.session_id)
-            .copied()
-            .filter(|count| *count > 0)
-            .unwrap_or(1)
-        } else {
-          0
-        };
 
         let ts = row
           .last_seen
@@ -226,12 +216,13 @@ impl HermesSource {
             cache_read,
             cache_write,
             is_compaction,
-            rounds,
+            0,
             calls,
             cost_embedded,
           ),
         });
       }
+      distribute_session_rounds(&mut records, &user_rounds);
     }
 
     // Fallback for older Hermes sessions that carry token totals on `sessions`
@@ -258,7 +249,8 @@ impl HermesSource {
         .get(session_id)
         .copied()
         .filter(|count| *count > 0)
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .min(calls);
       let ts = meta
         .ended_at
         .and_then(secs_to_dt)
@@ -540,6 +532,64 @@ fn smu_origin_key(model: &str, provider: &str, base_url: &str, mode: &str, task:
   )
 }
 
+/// Distribute each session's user round count across its primary (`task == ""`)
+/// model-usage rows in proportion to `calls` so multi-model sessions neither
+/// assign `rounds > calls` to the first model nor starve subsequent models of
+/// rounds.
+fn distribute_session_rounds(records: &mut [ParsedUsageRecord], user_rounds: &HashMap<String, u64>) {
+  let mut by_session: HashMap<String, Vec<usize>> = HashMap::new();
+  for (index, parsed) in records.iter().enumerate() {
+    if !parsed.record.is_compaction && parsed.record.agent.is_none() {
+      by_session
+        .entry(parsed.record.session_id.clone())
+        .or_default()
+        .push(index);
+    }
+  }
+
+  for (session_id, indices) in by_session {
+    let total_calls: u64 = indices.iter().map(|&idx| records[idx].record.calls).sum();
+    if total_calls == 0 {
+      continue;
+    }
+    let target_rounds = user_rounds
+      .get(&session_id)
+      .copied()
+      .filter(|count| *count > 0)
+      .unwrap_or(1)
+      .min(total_calls);
+
+    let mut assigned_sum = 0u64;
+    for &idx in &indices {
+      let calls = records[idx].record.calls;
+      let share = ((u128::from(target_rounds) * u128::from(calls)) / u128::from(total_calls)) as u64;
+      let capped = share.min(calls);
+      records[idx].record.rounds = capped;
+      assigned_sum += capped;
+    }
+
+    let mut remainder = target_rounds.saturating_sub(assigned_sum);
+    if remainder > 0 {
+      let mut order = indices;
+      order.sort_by_key(|&idx| {
+        let calls = records[idx].record.calls;
+        let rem = (u128::from(target_rounds) * u128::from(calls)) % u128::from(total_calls);
+        std::cmp::Reverse((rem, calls))
+      });
+      for idx in order {
+        if remainder == 0 {
+          break;
+        }
+        let spare = records[idx].record.calls.saturating_sub(records[idx].record.rounds);
+        if spare > 0 {
+          records[idx].record.rounds += 1;
+          remainder -= 1;
+        }
+      }
+    }
+  }
+}
+
 fn select_embedded_cost(actual: Option<f64>, estimated: Option<f64>) -> Option<f64> {
   actual
     .filter(|cost| cost.is_finite() && *cost > 0.0)
@@ -751,6 +801,51 @@ mod tests {
     assert_eq!(child_rec.rounds, 1);
     assert_eq!(child_rec.calls, 2);
     assert_eq!(child_rec.cost_embedded, Some(0.04));
+
+    std::fs::remove_dir_all(root).expect("cleanup temp dir");
+  }
+
+  #[test]
+  fn distributes_rounds_proportionally_across_multi_model_sessions() {
+    let root = temp_dir("multi-model-rounds");
+    std::fs::create_dir_all(&root).expect("create root");
+    let db_path = root.join("state.db");
+
+    {
+      let conn = Connection::open(&db_path).expect("create sqlite fixture");
+      conn
+        .execute_batch(
+          "
+          CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL);
+          CREATE TABLE session_model_usage (
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            task TEXT NOT NULL DEFAULT '',
+            api_call_count INTEGER NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL
+          );
+          CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, timestamp REAL NOT NULL);
+          INSERT INTO sessions VALUES ('s1', 'tui', 1780000000.0);
+          INSERT INTO messages VALUES
+            (1, 's1', 'user', 1.0), (2, 's1', 'user', 2.0), (3, 's1', 'user', 3.0),
+            (4, 's1', 'user', 4.0), (5, 's1', 'user', 5.0);
+          INSERT INTO session_model_usage VALUES
+            ('s1', 'model-a', '', 2, 100, 20),
+            ('s1', 'model-b', '', 8, 800, 160),
+            ('s1', 'model-helper', 'title_generation', 1, 50, 10);
+          ",
+        )
+        .expect("seed multi-model fixture");
+    }
+
+    let parsed = HermesSource::parse_cache_file(&db_path).expect("parse db");
+    assert_eq!(parsed.records.len(), 3);
+    assert_eq!(parsed.records[0].record.rounds, 1);
+    assert_eq!(parsed.records[0].record.calls, 2);
+    assert_eq!(parsed.records[1].record.rounds, 4);
+    assert_eq!(parsed.records[1].record.calls, 8);
+    assert_eq!(parsed.records[2].record.rounds, 0);
 
     std::fs::remove_dir_all(root).expect("cleanup temp dir");
   }

@@ -5,10 +5,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::debug;
-use walkdir::WalkDir;
 
 pub struct AntigravitySource {
   pub roots: Vec<PathBuf>,
@@ -42,6 +41,10 @@ impl AntigravitySource {
     ]))
   }
 
+  /// Discover compact `transcript.jsonl` files at Antigravity's fixed
+  /// `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl`
+  /// depth without walking `<conversation-id>/scratch/` workspaces or
+  /// `.system_generated/{steps,tasks,messages,logs/chunks}` trees.
   pub fn discover_files(&self) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut seen_sessions = HashSet::new();
@@ -56,22 +59,17 @@ impl AntigravitySource {
         continue;
       }
 
-      let mut root_files: Vec<PathBuf> = WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter_map(|entry| {
-          let path = entry.path();
-          if path.file_name().and_then(|name| name.to_str()) != Some("transcript.jsonl") {
-            return None;
-          }
-          if is_inside_chunks_dir(root, path) {
-            return None;
-          }
-          Some(path.to_path_buf())
-        })
-        .collect();
+      let single_conv = transcript_in_conversation_dir(root);
+      let mut root_files = if let Some(transcript) = single_conv {
+        vec![transcript]
+      } else {
+        let brain_dir = root.join("brain");
+        if brain_dir.is_dir() {
+          discover_brain_dir(&brain_dir)
+        } else {
+          discover_brain_dir(root)
+        }
+      };
       root_files.sort_unstable();
 
       for path in root_files {
@@ -98,6 +96,11 @@ impl AntigravitySource {
       let mut candidates = vec![root.join("conversation_summaries.db")];
       if let Some(parent) = root.parent() {
         candidates.push(parent.join("conversation_summaries.db"));
+        if parent.file_name().and_then(|name| name.to_str()) == Some("brain") {
+          if let Some(app_dir) = parent.parent() {
+            candidates.push(app_dir.join("conversation_summaries.db"));
+          }
+        }
       }
       for candidate in candidates {
         if candidate.is_file() && seen_dbs.insert(candidate.clone()) {
@@ -258,14 +261,10 @@ fn parse_transcript(path: &Path, summary: Option<&SummaryMeta>) -> Result<Parsed
     let cache_read = line.cache_read_tokens;
     let cache_write = line.cache_write_tokens;
     let has_tokens = prompt > 0 || completion > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0;
+    if !has_tokens {
+      return;
+    }
     let raw_model = line.model.as_deref().map(str::trim).filter(|value| !value.is_empty());
-
-    if is_compaction && !has_tokens {
-      return;
-    }
-    if !has_tokens && raw_model.is_none() {
-      return;
-    }
 
     let explicit_provider = line
       .provider
@@ -389,7 +388,7 @@ fn parse_transcript(path: &Path, summary: Option<&SummaryMeta>) -> Result<Parsed
 }
 
 fn read_summaries_db(path: &Path) -> Result<HashMap<String, SummaryMeta>> {
-  let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?;
+  let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
   let _ = conn.busy_timeout(Duration::from_millis(1000));
 
   let exists: i64 = conn.query_row(
@@ -533,13 +532,28 @@ fn home_dir() -> Option<PathBuf> {
     .map(PathBuf::from)
 }
 
-fn is_inside_chunks_dir(root: &Path, path: &Path) -> bool {
-  let rel = path.strip_prefix(root).unwrap_or(path);
-  rel
-    .parent()
-    .into_iter()
-    .flat_map(Path::components)
-    .any(|component| component == Component::Normal("chunks".as_ref()))
+fn transcript_in_conversation_dir(conv_dir: &Path) -> Option<PathBuf> {
+  let candidate = conv_dir.join(".system_generated").join("logs").join("transcript.jsonl");
+  candidate.is_file().then_some(candidate)
+}
+
+fn discover_brain_dir(brain_dir: &Path) -> Vec<PathBuf> {
+  let Ok(entries) = std::fs::read_dir(brain_dir) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for entry in entries.flatten() {
+    let Ok(file_type) = entry.file_type() else {
+      continue;
+    };
+    if !file_type.is_dir() {
+      continue;
+    }
+    if let Some(transcript) = transcript_in_conversation_dir(&entry.path()) {
+      out.push(transcript);
+    }
+  }
+  out
 }
 
 fn session_id_from_path(path: &Path) -> String {
@@ -694,10 +708,18 @@ mod tests {
 
     let dup_cli_logs = cli_brain.join("conv-123").join(".system_generated").join("logs");
     let cli_logs = cli_brain.join("conv-cli").join(".system_generated").join("logs");
+    let nested_scratch = app_brain
+      .join("conv-123")
+      .join("scratch")
+      .join("nested-fixture")
+      .join(".system_generated")
+      .join("logs");
     std::fs::create_dir_all(&dup_cli_logs).expect("create duplicate cli logs");
     std::fs::create_dir_all(&cli_logs).expect("create cli logs");
+    std::fs::create_dir_all(&nested_scratch).expect("create nested scratch fixture");
     std::fs::write(dup_cli_logs.join("transcript.jsonl"), "{}\n").expect("write duplicate cli transcript");
     std::fs::write(cli_logs.join("transcript.jsonl"), "{}\n").expect("write cli transcript");
+    std::fs::write(nested_scratch.join("transcript.jsonl"), "{}\n").expect("write scratch fixture transcript");
 
     let discovered = AntigravitySource::new(vec![app_brain, cli_brain]).discover_files();
     assert_eq!(
