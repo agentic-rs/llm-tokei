@@ -37,8 +37,16 @@ use crate::format::{
 use crate::model::{ParsedUsageFile, UsageRecord};
 use crate::pricing::{update_cached_prices, PricingTable};
 use crate::sources::{
-  claude::ClaudeSource, codex::CodexSource, copilot::CopilotSource, copilot_cli::CopilotCliSource, dsh::DshSource,
-  opencode::OpenCodeSource, pi_agent::PiAgentSource, UsageSource,
+  antigravity::{apply_summaries, AntigravitySource},
+  claude::ClaudeSource,
+  codex::CodexSource,
+  copilot::CopilotSource,
+  copilot_cli::CopilotCliSource,
+  dsh::DshSource,
+  hermes::HermesSource,
+  opencode::OpenCodeSource,
+  pi_agent::PiAgentSource,
+  UsageSource,
 };
 use crate::tips::tip_for_hour;
 
@@ -94,6 +102,8 @@ fn main() -> Result<()> {
         "copilot-cli".into(),
         "pi-agent".into(),
         "dsh".into(),
+        "antigravity".into(),
+        "hermes".into(),
       ]
     });
 
@@ -312,6 +322,69 @@ fn main() -> Result<()> {
           all.append(&mut v);
         }
         Err(e) if args.verbose => eprintln!("copilot: error: {e:#}"),
+        Err(_) => {}
+      }
+    }
+  }
+
+  if want.iter().any(|s| s == "antigravity") {
+    if let Some(source) = AntigravitySource::from_override(args.antigravity_dir.clone()) {
+      let summaries = source.load_summaries();
+      let progress = ProcessingProgress::new(args.format, args.verbose);
+      let result = if let Some(cache) = cache.as_mut() {
+        collect_one_record_source_with_cache(
+          cache,
+          "antigravity",
+          source.discover_files(),
+          |path| AntigravitySource::parse_cache_file_with_summaries(path, &summaries),
+          progress,
+        )
+      } else {
+        collect_one_record_source_direct(
+          "antigravity",
+          source.discover_files(),
+          |path| AntigravitySource::parse_file_with_summaries(path, &summaries),
+          progress,
+        )
+      };
+      match result {
+        Ok((mut records, stats)) => {
+          apply_summaries(&mut records, &summaries);
+          if args.verbose {
+            eprintln!("{}", format_cache_stats("antigravity", "files", &stats));
+          }
+          all.append(&mut records);
+        }
+        Err(error) if args.verbose => eprintln!("antigravity: error: {error:#}"),
+        Err(_) => {}
+      }
+    }
+  }
+
+  if want.iter().any(|s| s == "hermes") {
+    let path = args.hermes_dir.clone().or_else(HermesSource::default_path);
+    if let Some(path) = path {
+      let source = HermesSource::new(path);
+      let progress = ProcessingProgress::new(args.format, args.verbose);
+      let result = if let Some(cache) = cache.as_mut() {
+        collect_sqlite_source_with_cache(
+          cache,
+          "hermes",
+          source.discover_files(),
+          HermesSource::parse_cache_file,
+          progress,
+        )
+      } else {
+        collect_one_record_source_direct("hermes", source.discover_files(), HermesSource::parse_file, progress)
+      };
+      match result {
+        Ok((mut records, stats)) => {
+          if args.verbose {
+            eprintln!("{}", format_cache_stats("hermes", "db files", &stats));
+          }
+          all.append(&mut records);
+        }
+        Err(error) if args.verbose => eprintln!("hermes: error: {error:#}"),
         Err(_) => {}
       }
     }
@@ -747,10 +820,45 @@ fn collect_one_record_source_with_cache<F>(
   source: &str,
   files: Vec<PathBuf>,
   parse_file: F,
+  progress: ProcessingProgress,
+) -> Result<(Vec<UsageRecord>, CacheStats)>
+where
+  F: Fn(&Path) -> Result<ParsedUsageFile>,
+{
+  collect_source_with_cache_stamp(cache, source, files, parse_file, FileStamp::from_path, progress)
+}
+
+fn collect_sqlite_source_with_cache<F>(
+  cache: &mut CacheDb,
+  source: &str,
+  files: Vec<PathBuf>,
+  parse_file: F,
+  progress: ProcessingProgress,
+) -> Result<(Vec<UsageRecord>, CacheStats)>
+where
+  F: Fn(&Path) -> Result<ParsedUsageFile>,
+{
+  collect_source_with_cache_stamp(
+    cache,
+    source,
+    files,
+    parse_file,
+    FileStamp::from_sqlite_database,
+    progress,
+  )
+}
+
+fn collect_source_with_cache_stamp<F, S>(
+  cache: &mut CacheDb,
+  source: &str,
+  files: Vec<PathBuf>,
+  parse_file: F,
+  stamp_for: S,
   mut progress: ProcessingProgress,
 ) -> Result<(Vec<UsageRecord>, CacheStats)>
 where
   F: Fn(&Path) -> Result<ParsedUsageFile>,
+  S: Fn(&Path) -> Option<FileStamp>,
 {
   let mut out = Vec::new();
   let mut stats = CacheStats::new();
@@ -759,7 +867,7 @@ where
 
   let known = cache.file_stamps_for(source)?;
   for file in files {
-    let stamp_before = FileStamp::from_path(&file);
+    let stamp_before = stamp_for(&file);
     let was_known = known.get(&file).copied();
 
     if stamp_before.is_some_and(|stamp| was_known == Some(stamp)) {
@@ -781,7 +889,7 @@ where
     };
     debug!(source, file = %file.display(), summary = %parsed_file_summary(&parsed), "file summary");
 
-    let stamp_after = FileStamp::from_path(&file);
+    let stamp_after = stamp_for(&file);
     match (parsed.complete, stamp_before, stamp_after) {
       (true, Some(stamp_before), Some(stamp_after)) if stamp_before == stamp_after => {
         match cache.upsert_file(&file, stamp_before, source, &parsed) {

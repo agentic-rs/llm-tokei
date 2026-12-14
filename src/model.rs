@@ -11,6 +11,8 @@ pub enum Source {
   CopilotCli,
   PiAgent,
   Dsh,
+  Antigravity,
+  Hermes,
 }
 
 impl Source {
@@ -23,6 +25,8 @@ impl Source {
       Source::CopilotCli => "copilot-cli",
       Source::PiAgent => "pi-agent",
       Source::Dsh => "dsh",
+      Source::Antigravity => "antigravity",
+      Source::Hermes => "hermes",
     }
   }
 }
