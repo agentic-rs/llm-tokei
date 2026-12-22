@@ -1830,6 +1830,109 @@ fn hermes_sqlite_parses_multi_profile_and_refreshes_on_wal_updates() {
   assert_eq!(updated["calls"], 4);
 }
 
+/// Run a cold and a warm report over `home` and flatten each row to `keys | last day, counts`
+/// so fixture tests can compare the whole report at once.
+fn fixture_report(source: &str, home_var: &str, home: &std::path::Path) -> Vec<String> {
+  let cache_home = temp_cache_home(&format!("{source}-fixtures"));
+  let run = || {
+    let out = Command::new(bin())
+      .env("XDG_CACHE_HOME", &cache_home)
+      .env(home_var, home)
+      .args(["--source", source, "--format", "json"])
+      .args(["--group-by", "session,project,provider,model"])
+      .output()
+      .expect("run fixture report");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    out.stdout
+  };
+  let cold = run();
+  let warm = run();
+  let _ = std::fs::remove_dir_all(&cache_home);
+  assert_eq!(cold, warm, "warm-cache JSON must match the initial parse");
+
+  let report: serde_json::Value = serde_json::from_slice(&cold).expect("valid json");
+  let mut rows: Vec<String> = report
+    .as_array()
+    .expect("JSON rows")
+    .iter()
+    .map(|row| {
+      let keys = ["session", "project", "provider", "model"].map(|key| row["keys"][key].as_str().expect("key"));
+      format!(
+        "{} | {} in={} read={} write={} out={} think={} calls={} rounds={} sub={}",
+        keys.join(", "),
+        &row["last_ts"].as_str().expect("last_ts")[..10],
+        row["input"],
+        row["cache_read"],
+        row["cache_write"],
+        row["output"],
+        row["reasoning"],
+        row["calls"],
+        row["rounds"],
+        row["sub_agent_sessions"],
+      )
+    })
+    .collect();
+  rows.sort_unstable();
+  rows
+}
+
+#[test]
+fn antigravity_session_fixtures_report_exact_usage() {
+  let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/brain");
+  let home = temp_cache_home("antigravity-fixtures-home");
+  for session in ["rewound-steps", "subagent", "truncated-line"] {
+    let transcript = std::path::Path::new(session).join(".system_generated/logs/transcript.jsonl");
+    let target = home.join("brain").join(&transcript);
+    std::fs::create_dir_all(target.parent().unwrap()).expect("create logs dir");
+    std::fs::copy(fixtures.join(&transcript), target).expect("copy fixture transcript");
+  }
+  rusqlite::Connection::open(home.join("conversation_summaries.db"))
+    .expect("open summaries db")
+    .execute_batch(include_str!("fixtures/antigravity/conversation_summaries.sql"))
+    .expect("seed summaries db");
+
+  let rows = fixture_report("antigravity", "ANTIGRAVITY_HOME", &home);
+  let _ = std::fs::remove_dir_all(home);
+  assert_eq!(
+    rows,
+    [
+      "rewound-steps, example app, anthropic, claude-opus-5-5 | 2026-11-20 in=750 read=400 write=50 out=120 think=20 calls=1 rounds=1 sub=0",
+      "rewound-steps, example app, google, gemini-4-carbon | 2026-11-20 in=7620 read=6500 write=0 out=420 think=0 calls=3 rounds=1 sub=0",
+      "subagent, example app, google, gemini-4-neon | 2026-11-20 in=500 read=400 write=0 out=40 think=0 calls=1 rounds=1 sub=1",
+      "truncated-line, -, google, gemini-4-carbon | 2026-11-20 in=150 read=50 write=0 out=25 think=0 calls=1 rounds=1 sub=0",
+    ]
+  );
+}
+
+#[test]
+fn hermes_state_fixtures_report_exact_usage() {
+  let home = temp_cache_home("hermes-fixtures-home");
+  let minimal_profile = home.join("profiles").join("minimal");
+  std::fs::create_dir_all(&minimal_profile).expect("create minimal profile dir");
+  for (dir, sql) in [
+    (&home, include_str!("fixtures/hermes/state.sql")),
+    (&minimal_profile, include_str!("fixtures/hermes/minimal-state.sql")),
+  ] {
+    rusqlite::Connection::open(dir.join("state.db"))
+      .expect("open state db")
+      .execute_batch(sql)
+      .expect("seed state db");
+  }
+
+  let rows = fixture_report("hermes", "HERMES_HOME", &home);
+  let _ = std::fs::remove_dir_all(home);
+  assert_eq!(
+    rows,
+    [
+      "hermes-child, example, openrouter, deepseek-v4-flash | 2026-07-25 in=300 read=0 write=0 out=80 think=20 calls=2 rounds=1 sub=1",
+      "hermes-minimal, -, -, gpt-6.2-sol | 2026-07-25 in=700 read=0 write=0 out=90 think=0 calls=1 rounds=1 sub=0",
+      "hermes-root, example, openrouter, deepseek-v4-flash | 2026-07-25 in=200 read=0 write=0 out=40 think=40 calls=1 rounds=0 sub=0",
+      "hermes-root, example, openrouter, gpt-6.2-sol | 2026-07-25 in=1650 read=500 write=50 out=330 think=100 calls=4 rounds=2 sub=0",
+      "hermes-route, example, antigravity, gemini-4-carbon | 2026-07-25 in=500 read=100 write=0 out=60 think=0 calls=1 rounds=1 sub=0",
+    ]
+  );
+}
+
 #[test]
 fn config_round_trips_antigravity_and_hermes_dirs() {
   let (config_path, config_dir) = temp_config_file("config-antigravity-hermes", "");
