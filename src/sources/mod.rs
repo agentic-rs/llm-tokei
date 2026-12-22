@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod copilot;
@@ -13,6 +14,7 @@ pub mod copilot_cli;
 pub mod copilot_shutdown;
 pub mod dsh;
 pub mod dump;
+pub mod hermes;
 pub mod opencode;
 pub mod pi_agent;
 
