@@ -432,10 +432,10 @@ fn http_config(window: Duration) -> ureq::config::ConfigBuilder<ureq::typestate:
   ureq::Agent::config_builder()
     .timeout_resolve(Some(window))
     .timeout_connect(Some(window))
-    // In ureq 3.3 the send deadline also bounds the wait for headers. Setting
-    // recv_response would additionally cap the whole body after headers arrive.
     .timeout_send_request(Some(window))
-    .timeout_recv_body(Some(window))
+    .timeout_recv_response(Some(window))
+    // Each transport read gets a fresh window. A body timeout would cap the entire download.
+    .timeout_per_read(Some(window))
 }
 
 fn is_hex(value: &str, minimum: usize, maximum: usize) -> bool {
@@ -564,7 +564,7 @@ upsert,2025-08-01T00:00:00Z,cccccccccccccccccccccccccccccccccccccccc,3,openai,gp
     assert!(error.to_string().contains("changes.csv (1 B received)"), "{error:#}");
     assert!(matches!(
       error.downcast_ref::<ureq::Error>(),
-      Some(ureq::Error::Timeout(ureq::Timeout::RecvBody))
+      Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
     ));
   }
 
