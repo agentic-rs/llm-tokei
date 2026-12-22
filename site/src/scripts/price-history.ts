@@ -28,6 +28,7 @@ type CatalogRoute = {
 
 type CsvArtifact = {
   bytes: number;
+  dated_path?: string;
   latest_path: string;
   path: string;
   sha256: string;
@@ -262,7 +263,7 @@ async function loadPriceHistory(): Promise<void> {
     worker.addEventListener("message", handleWorkerMessage);
     worker.addEventListener("error", (event) => showFailure(event.message));
     worker.postMessage({
-      csv_url: new URL(manifest.prices.path, manifestUrl).toString(),
+      csv_url: new URL(manifest.prices.dated_path ?? manifest.prices.path, manifestUrl).toString(),
       type: "load",
     });
   } catch (error) {
@@ -849,11 +850,11 @@ function setProvenance(
   sourceCommit.href = `${priceManifest.source_repository}/commit/${priceManifest.source_commit_sha}`;
   downloadSize.textContent = formatBytes(priceManifest.prices.bytes);
   priceDownload.href = new URL(
-    priceManifest.prices.path,
+    priceManifest.prices.dated_path ?? priceManifest.prices.path,
     manifestUrl,
   ).toString();
   familyDownload.href = new URL(
-    priceManifest.families.path,
+    priceManifest.families.dated_path ?? priceManifest.families.path,
     manifestUrl,
   ).toString();
   familyDownloadSize.textContent = formatBytes(priceManifest.families.bytes);

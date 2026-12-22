@@ -5,6 +5,9 @@ import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { datedArtifactPath } from "./model-artifact.mjs";
+
+const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_CSV_BYTES = 512 * 1024 * 1024;
 
 export async function restorePriceHistoryBase(
@@ -13,34 +16,23 @@ export async function restorePriceHistoryBase(
 ) {
   try {
     const manifestUrl = new URL(options.manifest_url);
-    const manifestResponse = await fetchImplementation(manifestUrl, {
-      signal: AbortSignal.timeout(15_000),
+    const manifestBytes = await fetchBytes(fetchImplementation, manifestUrl, {
+      label: "manifest",
+      idle_timeout_ms: 15_000,
+      limit: MAX_MANIFEST_BYTES,
     });
-    if (!manifestResponse.ok) {
-      throw new Error(
-        `manifest request failed with HTTP ${manifestResponse.status}`,
-      );
-    }
-
-    const manifest = await manifestResponse.json();
-    validateManifest(manifest, options);
-    const csvUrl = new URL(manifest.prices.path, manifestUrl);
+    const manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    const filename = validateManifest(manifest, options);
+    const csvUrl = new URL(filename, manifestUrl);
     if (csvUrl.origin !== manifestUrl.origin) {
       throw new Error("manifest CSV must use the manifest origin");
     }
 
-    const csvResponse = await fetchImplementation(csvUrl, {
-      signal: AbortSignal.timeout(30_000),
+    const bytes = await fetchBytes(fetchImplementation, csvUrl, {
+      label: "CSV",
+      idle_timeout_ms: 30_000,
+      limit: manifest.prices.bytes,
     });
-    if (!csvResponse.ok) {
-      throw new Error(`CSV request failed with HTTP ${csvResponse.status}`);
-    }
-    const contentLength = Number(csvResponse.headers.get("content-length"));
-    if (Number.isFinite(contentLength) && contentLength > MAX_CSV_BYTES) {
-      throw new Error(`CSV exceeds the ${MAX_CSV_BYTES}-byte safety limit`);
-    }
-
-    const bytes = Buffer.from(await csvResponse.arrayBuffer());
     if (bytes.length !== manifest.prices.bytes) {
       throw new Error(
         `CSV size mismatch: expected ${manifest.prices.bytes}, received ${bytes.length}`,
@@ -52,7 +44,7 @@ export async function restorePriceHistoryBase(
     }
 
     const outputDirectory = path.resolve(options.output_directory);
-    const csvPath = path.join(outputDirectory, manifest.prices.path);
+    const csvPath = path.join(outputDirectory, filename);
     await mkdir(outputDirectory, { recursive: true });
     await writeFile(csvPath, bytes);
     return {
@@ -66,6 +58,63 @@ export async function restorePriceHistoryBase(
       available: false,
       reason: message,
     };
+  }
+}
+
+async function fetchBytes(fetchImplementation, url, { label, idle_timeout_ms, limit }) {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  let timer;
+  const resetTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      controller.abort(new Error(`${label} request stalled for ${idle_timeout_ms / 1000} seconds`));
+    }, idle_timeout_ms);
+  };
+
+  resetTimer();
+  try {
+    const response = await fetchImplementation(url, {
+      headers: { "accept-encoding": "identity" },
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`${label} request failed with HTTP ${response.status}`);
+    }
+
+    // Fetch exposes decoded bytes. A Content-Length value on a compressed
+    // response describes its encoded size, so enforce the limit as we read.
+    const contentLength = Number(response.headers.get("content-length"));
+    const encoding = response.headers.get("content-encoding");
+    if ((!encoding || encoding.toLowerCase() === "identity") && contentLength > limit) {
+      throw new Error(`${label} exceeds the ${limit}-byte limit`);
+    }
+
+    resetTimer();
+    const chunks = [];
+    let received = 0;
+    if (response.body) {
+      for await (const chunk of response.body) {
+        signal.throwIfAborted();
+        if (chunk.byteLength === 0) continue;
+        received += chunk.byteLength;
+        if (received > limit) {
+          throw new Error(`${label} exceeds the ${limit}-byte limit`);
+        }
+        chunks.push(chunk);
+        resetTimer();
+      }
+    }
+    signal.throwIfAborted();
+    return Buffer.concat(chunks, received);
+  } catch (error) {
+    // Fetch can report an AbortError for a body read. Keep our timeout reason
+    // and cancel unfinished bodies after other download failures.
+    if (signal.aborted) throw signal.reason;
+    controller.abort();
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -105,9 +154,18 @@ function validateManifest(manifest, options) {
   ) {
     throw new Error("manifest CSV checksum is invalid");
   }
-  if (manifest.prices.path !== `changes.${manifest.prices.sha256}.csv`) {
+  const legacyPath = `changes.${manifest.prices.sha256}.csv`;
+  if (manifest.prices.path === legacyPath && manifest.prices.dated_path === undefined) {
+    return legacyPath;
+  }
+  const datedPath = datedArtifactPath("changes", manifest.generated_at, manifest.prices.sha256);
+  if (manifest.prices.path !== legacyPath && manifest.prices.path !== datedPath) {
     throw new Error("manifest CSV path does not match its checksum");
   }
+  if (manifest.prices.dated_path !== undefined && manifest.prices.dated_path !== datedPath) {
+    throw new Error("manifest CSV dated path does not match its date and checksum");
+  }
+  return manifest.prices.dated_path ?? manifest.prices.path;
 }
 
 function isObject(value) {

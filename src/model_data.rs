@@ -1,11 +1,13 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
+use indicatif::{HumanBytes, ProgressBar, ProgressFinish, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::model_name::norm;
 use crate::pricing::Price;
@@ -15,6 +17,7 @@ const CACHE_DIRECTORY: &str = "llm-tokei.models";
 const CACHE_MANIFEST: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUNDLED_MANIFEST: &[u8] = include_bytes!("../data/model-data/manifest.json");
 const BUNDLED_PRICES_GZIP: &[u8] = include_bytes!("../data/model-data/changes.csv.gz");
 const BUNDLED_FAMILIES_GZIP: &[u8] = include_bytes!("../data/model-data/families.csv.gz");
@@ -28,14 +31,30 @@ struct ModelsManifest {
   source_commit_sha: String,
   prices: CsvArtifact,
   families: CsvArtifact,
+  // Keep the publisher's revision metadata when storing local paths.
+  #[serde(flatten)]
+  metadata: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct CsvArtifact {
   path: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  dated_path: Option<String>,
   latest_path: String,
   bytes: usize,
   sha256: String,
+}
+
+impl CsvArtifact {
+  fn download_path(&self) -> &str {
+    self.dated_path.as_deref().unwrap_or(&self.path)
+  }
+
+  fn dated_filename(&self, generated_at: DateTime<Utc>) -> String {
+    let name = self.latest_path.trim_end_matches(".csv");
+    format!("{name}.{}.{:.12}.csv", generated_at.date_naive(), self.sha256)
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -192,15 +211,15 @@ pub fn cached_model_data_path() -> Option<PathBuf> {
 
 pub fn update_cached_model_data() -> Result<PathBuf> {
   let directory = cached_model_data_path().context("cannot determine cache directory")?;
-  let agent = http_agent();
-  let manifest_bytes = fetch(&agent, MANIFEST_URL, MAX_MANIFEST_BYTES).context("requesting model data manifest")?;
-  let manifest = parse_manifest(&manifest_bytes, "model data manifest")?;
+  let agent = http_config(DOWNLOAD_IDLE_TIMEOUT).build().new_agent();
+  let manifest_bytes = fetch(&agent, MANIFEST_URL, CACHE_MANIFEST, None)?;
+  let mut manifest = parse_manifest(&manifest_bytes, "model data manifest")?;
 
   let base_url = MANIFEST_URL
     .strip_suffix(CACHE_MANIFEST)
     .context("model data manifest URL is invalid")?;
-  let prices = fetch_artifact(&agent, base_url, &manifest.prices)?;
-  let families = fetch_artifact(&agent, base_url, &manifest.families)?;
+  let prices = fetch_artifact(&agent, base_url, &mut manifest.prices, manifest.generated_at)?;
+  let families = fetch_artifact(&agent, base_url, &mut manifest.families, manifest.generated_at)?;
 
   CachedModelData::from_artifacts(&manifest, &prices, &families)?;
 
@@ -208,7 +227,7 @@ pub fn update_cached_model_data() -> Result<PathBuf> {
   write_artifact(&directory, &manifest.prices.path, &prices)?;
   write_artifact(&directory, &manifest.families.path, &families)?;
   let manifest_path = directory.join(CACHE_MANIFEST);
-  write_atomic(&manifest_path, &manifest_bytes)?;
+  write_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
   remove_stale_artifacts(&directory, &manifest)?;
   Ok(manifest_path)
 }
@@ -259,8 +278,8 @@ fn validate_manifest(manifest: &ModelsManifest) -> Result<()> {
   if !is_hex(&manifest.source_commit_sha, 40, 64) {
     bail!("model data manifest source commit is invalid");
   }
-  validate_artifact("changes", &manifest.prices)?;
-  validate_artifact("families", &manifest.families)?;
+  validate_artifact("changes", &manifest.prices, manifest.generated_at)?;
+  validate_artifact("families", &manifest.families, manifest.generated_at)?;
   Ok(())
 }
 
@@ -270,18 +289,22 @@ fn should_use_cached(candidate: &ModelsManifest, bundled: &ModelsManifest) -> bo
   !artifacts_match && candidate.generated_at > bundled.generated_at
 }
 
-fn validate_artifact(name: &str, artifact: &CsvArtifact) -> Result<()> {
+fn validate_artifact(name: &str, artifact: &CsvArtifact, generated_at: DateTime<Utc>) -> Result<()> {
   if artifact.bytes > MAX_ARTIFACT_BYTES {
     bail!("{name} CSV exceeds the {MAX_ARTIFACT_BYTES}-byte safety limit");
   }
   if !is_hex(&artifact.sha256, 64, 64) {
     bail!("{name} CSV checksum is invalid");
   }
-  if artifact.path != format!("{name}.{}.csv", artifact.sha256) {
-    bail!("{name} CSV path does not match its checksum");
-  }
   if artifact.latest_path != format!("{name}.csv") {
     bail!("{name} CSV shortcut path is invalid");
+  }
+  let dated = artifact.dated_filename(generated_at);
+  if artifact.path != format!("{name}.{}.csv", artifact.sha256) && artifact.path != dated {
+    bail!("{name} CSV path does not match its date and checksum");
+  }
+  if artifact.dated_path.as_ref().is_some_and(|path| path != &dated) {
+    bail!("{name} CSV dated path does not match its date and checksum");
   }
   Ok(())
 }
@@ -291,19 +314,64 @@ fn read_artifact(directory: &Path, artifact: &CsvArtifact) -> Result<Vec<u8>> {
   std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
 }
 
-fn fetch_artifact(agent: &ureq::Agent, base_url: &str, artifact: &CsvArtifact) -> Result<Vec<u8>> {
-  let url = format!("{base_url}{}", artifact.path);
-  fetch(agent, &url, artifact.bytes.saturating_add(1)).with_context(|| format!("requesting {}", artifact.path))
+fn fetch_artifact(
+  agent: &ureq::Agent,
+  base_url: &str,
+  artifact: &mut CsvArtifact,
+  generated_at: DateTime<Utc>,
+) -> Result<Vec<u8>> {
+  let url = format!("{base_url}{}", artifact.download_path());
+  let filename = artifact.dated_filename(generated_at);
+  let bytes = fetch(agent, &url, &filename, Some(artifact.bytes))?;
+  // The cache stores just one file, even when the publisher offers both URLs.
+  artifact.path = filename;
+  artifact.dated_path = None;
+  Ok(bytes)
 }
 
-fn fetch(agent: &ureq::Agent, url: &str, limit: usize) -> Result<Vec<u8>> {
-  let mut response = agent.get(url).call()?;
-  response
-    .body_mut()
-    .with_config()
-    .limit(limit as u64)
-    .read_to_vec()
-    .context("reading response body")
+fn fetch(agent: &ureq::Agent, url: &str, filename: &str, expected: Option<usize>) -> Result<Vec<u8>> {
+  let progress = download_progress(filename, expected);
+  let mut response = agent
+    .get(url)
+    .call()
+    .with_context(|| format!("requesting {filename}"))?;
+  // Apply the limit to decoded bytes so it also covers gzip responses.
+  let limit = expected.unwrap_or(MAX_MANIFEST_BYTES);
+  let reader = response.body_mut().as_reader().take(limit as u64 + 1);
+  let mut bytes = Vec::new();
+  progress
+    .wrap_read(reader)
+    .read_to_end(&mut bytes)
+    .map_err(ureq::Error::from)
+    .with_context(|| format!("downloading {filename} ({} received)", HumanBytes(bytes.len() as u64)))?;
+  if bytes.len() > limit {
+    bail!("{filename} exceeds the {limit}-byte download limit");
+  }
+  progress.finish_and_clear();
+  Ok(bytes)
+}
+
+fn download_progress(filename: &str, expected: Option<usize>) -> ProgressBar {
+  let (bar, template) = match expected {
+    Some(bytes) => (
+      ProgressBar::new(bytes as u64),
+      "{spinner} Downloading {msg}\n  {wide_bar} {percent:>3}% {bytes}/{total_bytes} {bytes_per_sec}",
+    ),
+    None => (ProgressBar::new_spinner(), "{spinner} Downloading {msg} {bytes}"),
+  };
+  let bar = bar
+    .with_finish(ProgressFinish::AndClear)
+    .with_style(ProgressStyle::with_template(template).expect("valid download progress template"))
+    .with_message(filename.to_owned());
+  if bar.is_hidden() {
+    let size = expected
+      .map(|bytes| format!(" ({})", HumanBytes(bytes as u64)))
+      .unwrap_or_default();
+    eprintln!("Downloading {filename}{size}");
+  } else {
+    bar.enable_steady_tick(Duration::from_millis(100));
+  }
+  bar
 }
 
 fn verify_artifact(artifact: &CsvArtifact, bytes: &[u8]) -> Result<()> {
@@ -360,11 +428,14 @@ fn remove_stale_artifacts(directory: &Path, manifest: &ModelsManifest) -> Result
   Ok(())
 }
 
-fn http_agent() -> ureq::Agent {
-  let config = ureq::Agent::config_builder()
-    .timeout_global(Some(std::time::Duration::from_secs(30)))
-    .build();
-  config.into()
+fn http_config(window: Duration) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+  ureq::Agent::config_builder()
+    .timeout_resolve(Some(window))
+    .timeout_connect(Some(window))
+    .timeout_send_request(Some(window))
+    .timeout_recv_response(Some(window))
+    // Each transport read gets a fresh window. A body timeout would cap the entire download.
+    .timeout_per_read(Some(window))
 }
 
 fn is_hex(value: &str, minimum: usize, maximum: usize) -> bool {
@@ -375,6 +446,9 @@ fn is_hex(value: &str, minimum: usize, maximum: usize) -> bool {
 mod tests {
   use super::*;
   use chrono::TimeZone;
+  use std::io::{BufRead, BufReader, Write};
+  use std::net::{Ipv4Addr, TcpListener};
+  use std::thread;
 
   const HISTORY: &str = "\
 op,ts,commit_sha,sequence,provider,model,input,output,reasoning,cache_read,cache_write,input_audio,output_audio
@@ -392,6 +466,106 @@ upsert,2025-08-01T00:00:00Z,cccccccccccccccccccccccccccccccccccccccc,3,openai,gp
       .families
       .iter()
       .any(|route| route.provider == "openai" && route.canonical_name == "gpt-5"));
+  }
+
+  #[test]
+  fn dated_paths_must_match_the_utc_day_and_digest_of_each_artifact() {
+    let mut manifest = parse_manifest(BUNDLED_MANIFEST, "test manifest").unwrap();
+    manifest.generated_at = "2026-07-27T20:00:00-04:00".parse().unwrap();
+    manifest.prices.sha256 = "a".repeat(64);
+    manifest.prices.path = format!("changes.{}.csv", manifest.prices.sha256);
+    let dated = format!("changes.2026-07-28.{:.12}.csv", manifest.prices.sha256);
+    manifest.prices.dated_path = Some(dated.clone());
+    manifest.families.dated_path = None;
+    manifest.families.path = format!("families.2026-07-28.{:.12}.csv", manifest.families.sha256);
+    validate_manifest(&manifest).unwrap();
+    assert_eq!(manifest.prices.download_path(), dated);
+
+    for invalid in [
+      format!("../{dated}"),
+      dated.replace("07-28", "07-27"),
+      "changes.2026-07-28.deadbeef0000.csv".into(),
+    ] {
+      manifest.prices.dated_path = Some(invalid);
+      assert!(validate_manifest(&manifest).is_err());
+    }
+  }
+
+  fn serve_in_chunks(pause: Duration) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let base_url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let mut lines = BufReader::new(&stream).lines();
+      let request = lines.next().unwrap().unwrap();
+      for line in lines {
+        if line.unwrap().is_empty() {
+          break;
+        }
+      }
+      stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\na")
+        .unwrap();
+      for byte in b"bcde" {
+        thread::sleep(pause);
+        if stream.write_all(&[*byte]).is_err() {
+          break;
+        }
+      }
+      request
+    });
+    (base_url, server)
+  }
+
+  #[test]
+  fn both_download_urls_produce_the_same_dated_cache_path() {
+    let agent = http_config(DOWNLOAD_IDLE_TIMEOUT).proxy(None).build().new_agent();
+    let sha256 = format!("{:x}", Sha256::digest(b"abcde"));
+    let legacy = format!("changes.{sha256}.csv");
+    let dated = format!("changes.2026-07-28.{sha256:.12}.csv");
+    for dated_path in [None, Some(dated.clone())] {
+      let expected_url = dated_path.as_ref().unwrap_or(&legacy);
+      let request = format!("GET /{expected_url} HTTP/1.1");
+      let mut artifact = CsvArtifact {
+        path: legacy.clone(),
+        dated_path,
+        latest_path: "changes.csv".into(),
+        bytes: 5,
+        sha256: sha256.clone(),
+      };
+      let generated_at = "2026-07-28T00:00:00Z".parse().unwrap();
+      let (base_url, server) = serve_in_chunks(Duration::ZERO);
+      let bytes = fetch_artifact(&agent, &base_url, &mut artifact, generated_at).unwrap();
+      assert_eq!(server.join().unwrap(), request);
+      assert_eq!(artifact.path, dated);
+      assert!(artifact.dated_path.is_none());
+      validate_artifact("changes", &artifact, generated_at).unwrap();
+      verify_artifact(&artifact, &bytes).unwrap();
+    }
+  }
+
+  fn download_in_chunks(window: Duration, pause: Duration) -> Result<Vec<u8>> {
+    let (base_url, server) = serve_in_chunks(pause);
+    let agent = http_config(window).proxy(None).build().new_agent();
+    let result = fetch(&agent, &format!("{base_url}changes.csv"), "changes.csv", Some(5));
+    server.join().unwrap();
+    result
+  }
+
+  #[test]
+  fn active_download_can_span_multiple_timeout_windows() {
+    let bytes = download_in_chunks(Duration::from_millis(400), Duration::from_millis(150)).unwrap();
+    assert_eq!(bytes, b"abcde");
+  }
+
+  #[test]
+  fn stalled_download_reports_file_and_partial_progress() {
+    let error = download_in_chunks(Duration::from_millis(100), Duration::from_millis(400)).unwrap_err();
+    assert!(error.to_string().contains("changes.csv (1 B received)"), "{error:#}");
+    assert!(matches!(
+      error.downcast_ref::<ureq::Error>(),
+      Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+    ));
   }
 
   #[test]
