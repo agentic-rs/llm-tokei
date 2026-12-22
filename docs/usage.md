@@ -373,6 +373,17 @@ price history and model-family mapping:
 llm-tokei update
 ```
 
+The updater shows each download on stderr. In a terminal, CSV downloads show
+bytes received, total size, percentage, and transfer speed. Each network read has
+a 30-second inactivity window, so a download can take longer while data keeps
+arriving. A failed download leaves the previous snapshot available.
+
+Cached CSV names use the UTC generation date and the first 12 characters of the
+content checksum, for example `changes.2026-11-22.c1cef1825bb5.csv`. The
+updater prefers the published manifest's `dated_path` and falls back to
+`path` for older releases. The local manifest's `path` matches the cached
+filename. Both formats use the full SHA-256 for verification.
+
 Normal reports never access the network. When the cache is present, each usage
 record uses cached data only when its manifest `generated_at` is newer than the
 bundled manifest. This prevents an older cache from overriding fresher data

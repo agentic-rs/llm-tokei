@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { datedArtifactPath } from "./model-artifact.mjs";
 import { writePriceHistoryManifest } from "./write-price-history-manifest.mjs";
 
 const COMMIT_SHA = "a".repeat(40);
@@ -41,7 +42,7 @@ test("writes checksummed price and family artifacts for one source commit", asyn
       source_repository: "https://github.com/anomalyco/models.dev",
       source_ref: "dev",
     },
-    new Date("2026-07-29T00:00:00.000Z"),
+    new Date("2026-07-28T17:00:00-07:00"),
   );
 
   const expected = {
@@ -54,12 +55,14 @@ test("writes checksummed price and family artifacts for one source commit", asyn
     source_commit_sha: COMMIT_SHA,
     prices: {
       path: `changes.${sha256(PRICE_CSV)}.csv`,
+      dated_path: `changes.2026-07-29.${sha256(PRICE_CSV).slice(0, 12)}.csv`,
       latest_path: "changes.csv",
       bytes: PRICE_CSV.length,
       sha256: sha256(PRICE_CSV),
     },
     families: {
       path: `families.${sha256(FAMILIES_CSV)}.csv`,
+      dated_path: `families.2026-07-29.${sha256(FAMILIES_CSV).slice(0, 12)}.csv`,
       latest_path: "families.csv",
       bytes: FAMILIES_CSV.length,
       sha256: sha256(FAMILIES_CSV),
@@ -75,6 +78,10 @@ test("writes checksummed price and family artifacts for one source commit", asyn
     PRICE_CSV,
   );
   assert.deepEqual(
+    readFileSync(path.join(directory, expected.prices.dated_path)),
+    PRICE_CSV,
+  );
+  assert.deepEqual(
     readFileSync(path.join(directory, expected.prices.latest_path)),
     PRICE_CSV,
   );
@@ -83,11 +90,49 @@ test("writes checksummed price and family artifacts for one source commit", asyn
     FAMILIES_CSV,
   );
   assert.deepEqual(
+    readFileSync(path.join(directory, expected.families.dated_path)),
+    FAMILIES_CSV,
+  );
+  assert.deepEqual(
     readFileSync(path.join(directory, expected.families.latest_path)),
     FAMILIES_CSV,
   );
   assert.equal(existsSync(csvPath), false);
   assert.equal(existsSync(familiesCsvPath), false);
+});
+
+test("keeps a source file whose Git identifier is also its content checksum", async (t) => {
+  const directory = mkdtempSync(path.join(tmpdir(), "price-history-manifest-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const commitSha = sha256(PRICE_CSV);
+  const csvPath = path.join(directory, `changes.${commitSha}.csv`);
+  const familiesCsvPath = path.join(directory, `families.${commitSha}.csv`);
+  writeFileSync(csvPath, PRICE_CSV);
+  writeFileSync(familiesCsvPath, FAMILIES_CSV);
+
+  const { manifest } = await writePriceHistoryManifest({
+    csv: csvPath,
+    families_csv: familiesCsvPath,
+    catalog_revision: CATALOG_REVISION,
+    generator_revision: GENERATOR_REVISION,
+    source_repository: "https://github.com/anomalyco/models.dev",
+    source_ref: "dev",
+  });
+
+  assert.equal(manifest.prices.path, path.basename(csvPath));
+  assert.deepEqual(readFileSync(csvPath), PRICE_CSV);
+  assert.deepEqual(readFileSync(path.join(directory, manifest.prices.dated_path)), PRICE_CSV);
+  assert.equal(existsSync(familiesCsvPath), false);
+});
+
+test("builds dated artifact names from the UTC calendar date", () => {
+  assert.equal(
+    datedArtifactPath("changes", "2026-07-28T17:00:00-07:00", "abcdef".repeat(10) + "0123"),
+    "changes.2026-07-29.abcdefabcdef.csv",
+  );
+  for (const invalid of ["2026-07-29", "2026-02-30T00:00:00Z", "2026-07-29T24:00:00Z"]) {
+    assert.throws(() => datedArtifactPath("changes", invalid, "a".repeat(64)), /generation date is invalid/);
+  }
 });
 
 test("rejects artifacts generated from different source commits", async (t) => {

@@ -4,6 +4,7 @@ export {};
 
 type CsvArtifact = {
   bytes: number;
+  dated_path?: string;
   latest_path: string;
   path: string;
   sha256: string;
@@ -105,7 +106,7 @@ async function loadFamilies(): Promise<void> {
       );
     }
 
-    const csvUrl = new URL(manifest.families.path, manifestUrl);
+    const csvUrl = new URL(manifest.families.dated_path ?? manifest.families.path, manifestUrl);
     const csvResponse = await fetch(csvUrl);
     if (!csvResponse.ok) {
       throw new Error(

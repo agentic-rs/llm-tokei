@@ -5,6 +5,8 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { datedArtifactPath } from "./model-artifact.mjs";
+
 export async function writePriceHistoryManifest(options, now = new Date()) {
   const csvPath = path.resolve(options.csv);
   const familiesCsvPath = path.resolve(options.families_csv);
@@ -20,6 +22,7 @@ export async function writePriceHistoryManifest(options, now = new Date()) {
   if (Number.isNaN(now.getTime())) {
     throw new Error("manifest generation date is invalid");
   }
+  const generatedAt = now.toISOString();
 
   const [pricesSource, familiesSource] = await Promise.all([
     inspectArtifact(csvPath, "changes"),
@@ -29,15 +32,15 @@ export async function writePriceHistoryManifest(options, now = new Date()) {
     throw new Error("price and family CSVs must use the same source commit");
   }
   const [prices, families] = await Promise.all([
-    publishArtifact(pricesSource, "changes"),
-    publishArtifact(familiesSource, "families"),
+    publishArtifact(pricesSource, "changes", generatedAt),
+    publishArtifact(familiesSource, "families", generatedAt),
   ]);
 
   const manifest = {
     schema_version: 2,
     catalog_revision: options.catalog_revision,
     generator_revision: options.generator_revision,
-    generated_at: now.toISOString(),
+    generated_at: generatedAt,
     source_repository: options.source_repository,
     source_ref: options.source_ref,
     source_commit_sha: pricesSource.source_commit_sha,
@@ -71,17 +74,22 @@ async function inspectArtifact(filePath, name) {
   };
 }
 
-async function publishArtifact(source, name) {
+async function publishArtifact(source, name, generatedAt) {
   const directory = path.dirname(source.file_path);
   const immutableName = `${name}.${source.sha256}.csv`;
+  const datedName = datedArtifactPath(name, generatedAt, source.sha256);
   const latestName = `${name}.csv`;
-  await Promise.all([
-    writeFile(path.join(directory, immutableName), source.bytes),
-    writeFile(path.join(directory, latestName), source.bytes),
-  ]);
-  await rm(source.file_path);
+  const filenames = [immutableName, datedName, latestName];
+  const sourceName = path.basename(source.file_path);
+  await Promise.all(
+    filenames
+      .filter((filename) => filename !== sourceName)
+      .map((filename) => writeFile(path.join(directory, filename), source.bytes)),
+  );
+  if (!filenames.includes(sourceName)) await rm(source.file_path);
   return {
     path: immutableName,
+    dated_path: datedName,
     latest_path: latestName,
     bytes: source.bytes.length,
     sha256: source.sha256,
