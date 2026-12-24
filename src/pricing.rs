@@ -250,6 +250,16 @@ impl PricingTable {
         routes.push(route.model);
       }
     }
+    // An older family snapshot may omit a newly registered model. Its official
+    // price can already exist under a vendor alias such as claude-opus-5-5.
+    for (canonical, info) in &self.models {
+      if !info.aliases.is_empty() {
+        self
+          .family_routes
+          .entry((info.provider.clone(), canonical.clone()))
+          .or_insert_with(|| info.aliases.clone());
+      }
+    }
     self.historical_prices = model_data.prices;
   }
 
@@ -552,6 +562,26 @@ mod tests {
       rounds: 1,
       calls: 1,
       cost_embedded: None,
+    }
+  }
+
+  #[test]
+  fn official_cost_uses_bundled_vendor_rates_for_antigravity_models() {
+    let table = table();
+    let ts = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
+    for (provider, model) in [
+      ("google", "gemini-4-argon"),
+      ("google", "gemini-4-carbon"),
+      ("google", "gemini-4-hydrogen"),
+      ("google", "gemini-4-neon"),
+      ("anthropic", "claude-opus-5"),
+      ("anthropic", "claude-opus-5-5"),
+    ] {
+      let usage = usage_record(ts, "antigravity", model);
+      let official = table.cost_breakdown_for(&usage, CostMode::Official).unwrap().total();
+      let rate = table.historical_prices.lookup(provider, model, ts).unwrap().input;
+      assert!(rate > 0.0);
+      assert_eq!(official, rate, "{model}");
     }
   }
 

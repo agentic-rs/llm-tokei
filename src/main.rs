@@ -329,23 +329,19 @@ fn main() -> Result<()> {
 
   if want.iter().any(|s| s == "antigravity") {
     if let Some(source) = AntigravitySource::from_override(args.antigravity_dir.clone()) {
-      let summaries = source.load_summaries();
+      let files = source.discover_files();
+      let summaries = source.load_summaries(&files);
       let progress = ProcessingProgress::new(args.format, args.verbose);
       let result = if let Some(cache) = cache.as_mut() {
         collect_one_record_source_with_cache(
           cache,
           "antigravity",
-          source.discover_files(),
-          |path| AntigravitySource::parse_cache_file_with_summaries(path, &summaries),
+          files,
+          AntigravitySource::parse_cache_file,
           progress,
         )
       } else {
-        collect_one_record_source_direct(
-          "antigravity",
-          source.discover_files(),
-          |path| AntigravitySource::parse_file_with_summaries(path, &summaries),
-          progress,
-        )
+        collect_one_record_source_direct("antigravity", files, AntigravitySource::parse_file, progress)
       };
       match result {
         Ok((mut records, stats)) => {

@@ -1,7 +1,7 @@
 use crate::model::{ParsedUsageFile, ParsedUsageRecord, SessionKind, Source, UsageRecord};
 use crate::sources::{read_jsonl_with_status, summarize_records, JsonlPosition, UsageSource};
 use anyhow::Result;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -46,21 +46,16 @@ impl AntigravitySource {
   /// depth without walking `<conversation-id>/scratch/` workspaces or
   /// `.system_generated/{steps,tasks,messages,logs/chunks}` trees.
   pub fn discover_files(&self) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut seen_sessions = HashSet::new();
-    let dedupe_across_roots = self.roots.len() > 1;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut session_indices = HashMap::new();
 
     for root in &self.roots {
       if !root.exists() {
         continue;
       }
-      if root.is_file() {
-        files.push(root.clone());
-        continue;
-      }
-
-      let single_conv = transcript_in_conversation_dir(root);
-      let mut root_files = if let Some(transcript) = single_conv {
+      let mut root_files = if root.is_file() {
+        vec![root.clone()]
+      } else if let Some(transcript) = transcript_in_conversation_dir(root) {
         vec![transcript]
       } else {
         let brain_dir = root.join("brain");
@@ -73,9 +68,16 @@ impl AntigravitySource {
       root_files.sort_unstable();
 
       for path in root_files {
-        if dedupe_across_roots {
-          let session_id = session_id_from_path(&path);
-          if !seen_sessions.insert(session_id) {
+        if self.roots.len() > 1 {
+          let index = *session_indices
+            .entry(session_id_from_path(&path))
+            .or_insert(files.len());
+          // Inspect contents only for duplicate IDs. Never add overlapping copies
+          // together, and keep the earlier root when both are equally usable.
+          if let Some(selected) = files.get_mut(index) {
+            if transcript_score(&path) > transcript_score(selected) {
+              *selected = path;
+            }
             continue;
           }
         }
@@ -88,11 +90,18 @@ impl AntigravitySource {
 
   /// Load session titles, workspace directories, and sub-agent parent links
   /// from sibling `conversation_summaries.db` SQLite databases when present.
-  pub fn load_summaries(&self) -> HashMap<String, SummaryMeta> {
-    let mut db_paths = Vec::new();
-    let mut seen_dbs = HashSet::new();
-
+  pub fn load_summaries(&self, files: &[PathBuf]) -> HashMap<String, SummaryMeta> {
+    let mut summaries = HashMap::new();
     for root in &self.roots {
+      // A Desktop and CLI copy may have different workspace or parent links.
+      let selected: HashSet<_> = files
+        .iter()
+        .filter(|path| path.starts_with(root))
+        .map(|path| session_id_from_path(path))
+        .collect();
+      if selected.is_empty() {
+        continue;
+      }
       let mut candidates = vec![root.join("conversation_summaries.db")];
       if let Some(parent) = root.parent() {
         candidates.push(parent.join("conversation_summaries.db"));
@@ -102,67 +111,40 @@ impl AntigravitySource {
           }
         }
       }
-      for candidate in candidates {
-        if candidate.is_file() && seen_dbs.insert(candidate.clone()) {
-          db_paths.push(candidate);
-        }
-      }
-    }
-
-    let mut summaries = HashMap::new();
-    for db_path in db_paths {
-      if let Ok(loaded) = read_summaries_db(&db_path) {
-        for (conversation_id, meta) in loaded {
-          summaries.entry(conversation_id).or_insert(meta);
+      for candidate in candidates.iter().filter(|path| path.is_file()) {
+        if let Ok(loaded) = read_summaries_db(candidate) {
+          for (conversation_id, meta) in loaded {
+            if selected.contains(&conversation_id) {
+              summaries.entry(conversation_id).or_insert(meta);
+            }
+          }
         }
       }
     }
     summaries
   }
 
-  pub fn parse_file_with_summaries(
-    path: &Path,
-    summaries: &HashMap<String, SummaryMeta>,
-  ) -> Result<Option<Vec<UsageRecord>>> {
-    let records = Self::parse_cache_file_with_summaries(path, summaries)?.into_usage_records();
+  pub fn parse_file(path: &Path) -> Result<Option<Vec<UsageRecord>>> {
+    let records = Self::parse_cache_file(path)?.into_usage_records();
     Ok((!records.is_empty()).then_some(records))
   }
 
-  #[cfg(test)]
   pub fn parse_cache_file(path: &Path) -> Result<ParsedUsageFile> {
-    parse_transcript(path, None)
-  }
-
-  pub fn parse_cache_file_with_summaries(
-    path: &Path,
-    summaries: &HashMap<String, SummaryMeta>,
-  ) -> Result<ParsedUsageFile> {
-    let session_id = session_id_from_path(path);
-    parse_transcript(path, summaries.get(&session_id))
+    parse_transcript(path)
   }
 }
 
+/// The summary database changes independently of transcript stamps. Replace all
+/// summary fields, including values cached by older versions for deleted rows.
 pub fn apply_summaries(records: &mut [UsageRecord], summaries: &HashMap<String, SummaryMeta>) {
-  if summaries.is_empty() {
-    return;
-  }
+  let empty = SummaryMeta::default();
   for record in records {
-    let Some(meta) = summaries.get(&record.session_id) else {
-      continue;
-    };
+    let meta = summaries.get(&record.session_id).unwrap_or(&empty);
     record.session_kind = meta.session_kind;
-    if meta.parent_session_id.is_some() {
-      record.parent_session_id.clone_from(&meta.parent_session_id);
-    }
-    if meta.title.is_some() {
-      record.session_title.clone_from(&meta.title);
-    }
-    if meta.project_cwd.is_some() {
-      record.project_cwd.clone_from(&meta.project_cwd);
-    }
-    if meta.agent_name.is_some() {
-      record.agent.clone_from(&meta.agent_name);
-    }
+    record.parent_session_id.clone_from(&meta.parent_session_id);
+    record.session_title.clone_from(&meta.title);
+    record.project_cwd.clone_from(&meta.project_cwd);
+    record.agent.clone_from(&meta.agent_name);
   }
 }
 
@@ -172,11 +154,12 @@ impl UsageSource for AntigravitySource {
   }
 
   fn collect(&self) -> Result<Vec<UsageRecord>> {
-    let summaries = self.load_summaries();
+    let files = self.discover_files();
+    let summaries = self.load_summaries(&files);
     let mut out = Vec::new();
-    for path in self.discover_files() {
+    for path in files {
       debug!(source = "antigravity", file = %path.display(), "processing file");
-      if let Ok(Some(records)) = Self::parse_file_with_summaries(&path, &summaries) {
+      if let Ok(Some(records)) = Self::parse_file(&path) {
         debug!(
           source = "antigravity",
           file = %path.display(),
@@ -186,6 +169,7 @@ impl UsageSource for AntigravitySource {
         out.extend(records);
       }
     }
+    apply_summaries(&mut out, &summaries);
     Ok(out)
   }
 }
@@ -214,6 +198,24 @@ struct Line {
   cache_write_tokens: u64,
 }
 
+impl Line {
+  fn has_usage(&self) -> bool {
+    matches!(self.kind.as_deref(), Some("PLANNER_RESPONSE" | "CHECKPOINT"))
+      && (self.input_tokens > 0 || self.output_tokens > 0 || self.cache_read_tokens > 0 || self.cache_write_tokens > 0)
+  }
+}
+
+/// Prefer more usable steps, then a clean parse over a truncated copy.
+fn transcript_score(path: &Path) -> (usize, bool) {
+  let mut steps = 0;
+  let complete = read_jsonl_with_status::<Line, _>(path, |line, _| {
+    if line.has_usage() {
+      steps += 1;
+    }
+  });
+  complete.map(|complete| (steps, complete)).unwrap_or_default()
+}
+
 #[derive(Clone, Default)]
 struct ModelContext {
   provider: Option<String>,
@@ -221,49 +223,23 @@ struct ModelContext {
   mode: Option<String>,
 }
 
-struct PendingStep {
-  origin_key: String,
-  ts: Option<DateTime<Utc>>,
-  context: ModelContext,
-  prompt: u64,
-  completion: u64,
-  reasoning: u64,
-  cache_read: u64,
-  cache_write: u64,
-  is_compaction: bool,
-  round_slot: Option<u64>,
-}
-
-fn parse_transcript(path: &Path, summary: Option<&SummaryMeta>) -> Result<ParsedUsageFile> {
-  let mut pending: Vec<PendingStep> = Vec::new();
-  let mut user_rounds: u64 = 0;
+fn parse_transcript(path: &Path) -> Result<ParsedUsageFile> {
+  let session_id = session_id_from_path(path);
+  let mut records = Vec::new();
+  let mut pending_user_round = false;
   let mut last_context = ModelContext::default();
 
   let complete = read_jsonl_with_status::<Line, _>(path, |line, position| {
-    let Some(kind) = line.kind.as_deref() else {
+    if line.kind.as_deref() == Some("USER_INPUT") {
+      pending_user_round = true;
       return;
-    };
-
-    if kind == "USER_INPUT" {
-      user_rounds += 1;
+    }
+    if !line.has_usage() {
       return;
     }
 
-    let is_compaction = match kind {
-      "PLANNER_RESPONSE" => false,
-      "CHECKPOINT" => true,
-      _ => return,
-    };
-
+    let is_compaction = line.kind.as_deref() == Some("CHECKPOINT");
     let reasoning = line.reasoning_tokens.min(line.output_tokens);
-    let completion = line.output_tokens.saturating_sub(reasoning);
-    let prompt = line.input_tokens;
-    let cache_read = line.cache_read_tokens;
-    let cache_write = line.cache_write_tokens;
-    let has_tokens = prompt > 0 || completion > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0;
-    if !has_tokens {
-      return;
-    }
     let raw_model = line.model.as_deref().map(str::trim).filter(|value| !value.is_empty());
 
     let explicit_provider = line
@@ -300,84 +276,52 @@ fn parse_transcript(path: &Path, summary: Option<&SummaryMeta>) -> Result<Parsed
       .created_at
       .as_deref()
       .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-      .map(|dt| dt.with_timezone(&Utc));
-
-    pending.push(PendingStep {
-      origin_key: origin_key(line.step_index, position),
-      ts,
-      context,
-      prompt,
-      completion,
-      reasoning,
-      cache_read,
-      cache_write,
-      is_compaction,
-      round_slot: (!is_compaction).then(|| user_rounds.max(1)),
-    });
-  })?;
-
-  if pending.is_empty() {
-    return Ok(ParsedUsageFile::new(complete, Vec::new()));
-  }
-
-  let session_id = session_id_from_path(path);
-  let session_kind = summary.map_or(SessionKind::Root, |meta| meta.session_kind);
-  let parent_session_id = summary.and_then(|meta| meta.parent_session_id.clone());
-  let session_title = summary.and_then(|meta| meta.title.clone());
-  let project_cwd = summary.and_then(|meta| meta.project_cwd.clone());
-  let agent_name = summary.and_then(|meta| meta.agent_name.clone());
-
-  let mut last_round_seen: u64 = 0;
-  let mut records = Vec::with_capacity(pending.len());
-
-  for step in pending {
-    let rounds = match step.round_slot {
-      Some(slot) if slot != last_round_seen => {
-        last_round_seen = slot;
-        1
-      }
-      _ => 0,
+      .map(|dt| dt.with_timezone(&Utc))
+      .unwrap_or(DateTime::UNIX_EPOCH);
+    let rounds = if pending_user_round && !is_compaction {
+      pending_user_round = false;
+      1
+    } else {
+      0
     };
-    let ts = step
-      .ts
-      .unwrap_or_else(|| Utc.timestamp_opt(0, 0).single().unwrap_or_else(Utc::now));
 
     records.push(ParsedUsageRecord {
-      origin_key: step.origin_key,
+      origin_key: origin_key(line.step_index, position),
       record: UsageRecord {
         source: Source::Antigravity,
         session_id: session_id.clone(),
-        session_kind,
-        parent_session_id: parent_session_id.clone(),
-        session_title: session_title.clone(),
-        project_cwd: project_cwd.clone(),
+        session_kind: SessionKind::Root,
+        parent_session_id: None,
+        session_title: None,
+        project_cwd: None,
         project_name: None,
-        provider: step.context.provider,
-        model: step.context.model,
+        provider: context.provider,
+        model: context.model,
         service_tier: None,
         ts,
-        prompt: step.prompt,
-        completion: step.completion,
+        prompt: line.input_tokens,
+        completion: line.output_tokens - reasoning,
         input_bytes: 0,
         output_bytes: 0,
         input_estimated: false,
         output_estimated: false,
         input_bytes_estimated: true,
         output_bytes_estimated: true,
-        reasoning: step.reasoning,
-        cache_read: step.cache_read,
-        cache_write: step.cache_write,
+        reasoning,
+        cache_read: line.cache_read_tokens,
+        cache_write: line.cache_write_tokens,
         total_direct: None,
-        mode: step.context.mode,
-        agent: agent_name.clone(),
-        is_compaction: step.is_compaction,
+        mode: context.mode,
+        agent: None,
+        is_compaction,
         rounds,
         calls: 1,
         cost_embedded: None,
       },
     });
-  }
+  })?;
 
+  // A transcript may begin mid-turn and contain no recorded user round.
   if records.iter().all(|parsed| parsed.record.rounds == 0) {
     if let Some(first_planner) = records.iter_mut().find(|parsed| !parsed.record.is_compaction) {
       first_planner.record.rounds = 1;
@@ -731,6 +675,39 @@ mod tests {
   }
 
   #[test]
+  fn duplicate_transcripts_prefer_more_usage_then_complete_json_then_root_order() {
+    let root = temp_root("copies");
+    let desktop = root.join("desktop");
+    let cli = root.join("cli");
+    let source = AntigravitySource::new(vec![desktop.clone(), cli.clone()]);
+    let relative = "shared/.system_generated/logs/transcript.jsonl";
+    for (dir, title) in [(&desktop, "Desktop"), (&cli, "CLI")] {
+      std::fs::create_dir_all(dir.join(relative).parent().unwrap()).unwrap();
+      let db = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+      db.execute(
+        "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT)",
+        [],
+      )
+      .unwrap();
+      db.execute("INSERT INTO conversation_summaries VALUES ('shared', ?1)", [title])
+        .unwrap();
+    }
+    let step = r#"{"type":"PLANNER_RESPONSE","input_tokens":50}"#;
+    std::fs::write(cli.join(relative), step).unwrap();
+    std::fs::write(desktop.join(relative), format!("{step}\n{{")).unwrap();
+    let selected = source.collect().unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].session_title.as_deref(), Some("CLI"));
+
+    std::fs::write(desktop.join(relative), step).unwrap();
+    assert_eq!(source.discover_files(), [desktop.join(relative)]);
+    std::fs::write(cli.join(relative), format!("{step}\n{step}\n")).unwrap();
+    assert_eq!(source.discover_files(), [cli.join(relative)]);
+    assert_eq!(source.collect().unwrap().len(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
   fn enriches_workspace_uri_title_and_subagent_lineage_from_summaries_db() {
     let root = temp_root("summaries");
     let brain = root.join("brain");
@@ -768,7 +745,7 @@ mod tests {
     drop(conn);
 
     let source = AntigravitySource::new(vec![brain]);
-    let records = source.collect().expect("collect antigravity records");
+    let mut records = source.collect().expect("collect antigravity records");
     assert_eq!(records.len(), 1);
     let rec = &records[0];
     assert_eq!(rec.session_kind, SessionKind::SubAgent);
@@ -777,7 +754,46 @@ mod tests {
     assert_eq!(rec.project_cwd.as_deref(), Some("/workspace/my repo"));
     assert_eq!(rec.agent.as_deref(), Some("research"));
 
+    // Simulate a cache written by a version that persisted summary fields.
+    // Both a cleared row and a missing database must restore transcript-only data.
+    let raw = AntigravitySource::parse_cache_file(&logs.join("transcript.jsonl"))
+      .unwrap()
+      .into_usage_records();
+    let mut cached = records.clone();
+    let cleared = HashMap::from([("conv-sub".to_owned(), SummaryMeta::default())]);
+    apply_summaries(&mut cached, &cleared);
+    assert_eq!(cached, raw);
+    apply_summaries(&mut records, &HashMap::new());
+    assert_eq!(records, raw);
+    assert_eq!(raw[0].session_kind, SessionKind::Root);
+    assert_eq!(raw[0].project_cwd, None);
+
     std::fs::remove_dir_all(root).expect("cleanup temp root");
+  }
+
+  #[test]
+  fn first_user_round_belongs_to_the_planner_after_the_prompt() {
+    let root = temp_root("mid-turn");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("transcript.jsonl");
+    std::fs::write(
+      &path,
+      concat!(
+        r#"{"type":"PLANNER_RESPONSE","model":"previous","input_tokens":1}"#,
+        "\n",
+        r#"{"type":"USER_INPUT"}"#,
+        "\n",
+        r#"{"type":"CHECKPOINT","output_tokens":1}"#,
+        "\n",
+        r#"{"type":"PLANNER_RESPONSE","model":"current","output_tokens":2}"#,
+        "\n",
+      ),
+    )
+    .unwrap();
+    let records = AntigravitySource::parse_file(&path).unwrap().unwrap();
+    assert_eq!(records.iter().map(|r| r.rounds).collect::<Vec<_>>(), [0, 0, 1]);
+    assert_eq!(records[2].model.as_deref(), Some("current"));
+    std::fs::remove_dir_all(root).unwrap();
   }
 
   #[test]
