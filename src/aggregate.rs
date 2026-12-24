@@ -155,15 +155,7 @@ pub fn key_for(r: &UsageRecord, dims: &[GroupDim], date_bucket_unit: &str, prici
         })
         .unwrap_or_else(|| "-".into()),
       GroupDim::Date => date_bucket(r.ts, date_bucket_unit),
-      GroupDim::Session => {
-        let sid = &r.session_id;
-        // shorten long ids for readability
-        if sid.len() > 14 {
-          format!("{}…", &sid[..14])
-        } else {
-          sid.clone()
-        }
-      }
+      GroupDim::Session => r.session_id.clone(),
     })
     .collect()
 }
@@ -177,9 +169,9 @@ pub fn aggregate(
   cost_per: Option<GroupDim>,
   cost_mode: CostMode,
 ) -> Vec<Aggregate> {
-  let session_parents: BTreeMap<&str, Option<&str>> = records
+  let session_parents: BTreeMap<_, _> = records
     .iter()
-    .map(|r| (r.session_id.as_str(), r.parent_session_id.as_deref()))
+    .map(|r| (r.session_id.as_str(), (r.session_kind, r.parent_session_id.as_deref())))
     .collect();
   let mut map: BTreeMap<Vec<String>, Aggregate> = BTreeMap::new();
   let mut root_session_sets: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
@@ -218,10 +210,12 @@ pub fn aggregate(
       first_ts: None,
       last_ts: None,
     });
-    root_session_sets
-      .entry(key.clone())
-      .or_default()
-      .insert(root_session_id(&r.session_id, &session_parents).to_string());
+    if let Some(root) = root_session_id(&r.session_id, &session_parents) {
+      root_session_sets
+        .entry(key.clone())
+        .or_default()
+        .insert(root.to_string());
+    }
     if r.session_kind == SessionKind::SubAgent {
       sub_agent_session_sets
         .entry(key)
@@ -282,16 +276,21 @@ pub fn aggregate(
   map.into_values().collect()
 }
 
-fn root_session_id<'a>(session_id: &'a str, parents: &BTreeMap<&'a str, Option<&'a str>>) -> &'a str {
+fn root_session_id<'a>(
+  session_id: &'a str,
+  parents: &BTreeMap<&str, (SessionKind, Option<&'a str>)>,
+) -> Option<&'a str> {
   let mut current = session_id;
   let mut seen = BTreeSet::new();
   while seen.insert(current) {
-    match parents.get(current).copied().flatten() {
-      Some(parent) => current = parent,
-      None => break,
+    match parents.get(current) {
+      Some((_, Some(parent))) => current = parent,
+      // A child with no parent metadata is already counted as a subagent.
+      Some((SessionKind::SubAgent, None)) => return None,
+      _ => return Some(current),
     }
   }
-  current
+  None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,13 +374,30 @@ mod tests {
 
   #[test]
   fn root_session_id_follows_nested_sub_agents() {
-    let parents = BTreeMap::from([("root", None), ("child", Some("root")), ("grandchild", Some("child"))]);
-    assert_eq!(root_session_id("grandchild", &parents), "root");
+    let parents = BTreeMap::from([
+      ("root", (SessionKind::Root, None)),
+      ("child", (SessionKind::SubAgent, Some("root"))),
+      ("grandchild", (SessionKind::SubAgent, Some("child"))),
+    ]);
+    assert_eq!(root_session_id("grandchild", &parents), Some("root"));
+  }
+
+  #[test]
+  fn parentless_sub_agent_is_not_also_a_root() {
+    let parents = BTreeMap::from([
+      ("child", (SessionKind::SubAgent, None)),
+      ("grandchild", (SessionKind::SubAgent, Some("child"))),
+    ]);
+    assert_eq!(root_session_id("child", &parents), None);
+    assert_eq!(root_session_id("grandchild", &parents), None);
   }
 
   #[test]
   fn root_session_id_stops_on_cycles() {
-    let parents = BTreeMap::from([("one", Some("two")), ("two", Some("one"))]);
-    assert!(matches!(root_session_id("one", &parents), "one" | "two"));
+    let parents = BTreeMap::from([
+      ("one", (SessionKind::SubAgent, Some("two"))),
+      ("two", (SessionKind::SubAgent, Some("one"))),
+    ]);
+    assert_eq!(root_session_id("one", &parents), None);
   }
 }

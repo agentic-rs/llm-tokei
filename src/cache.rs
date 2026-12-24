@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const CACHE_SCHEMA_VERSION: i64 = 11;
+const CACHE_SCHEMA_VERSION: i64 = 12;
 
 const FILES_SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS files (
@@ -404,6 +404,7 @@ impl CacheDb {
     let suffix: &[&str] = match schema_version {
       9 => &[],
       10 => &["service_tier"],
+      11 => &["tag"],
       _ => return Ok(None),
     };
     let matches = columns_match(&table_columns(conn, "files")?, EXPECTED_FILES_COLUMNS)
@@ -459,6 +460,9 @@ impl CacheDb {
          UPDATE files SET file_mtime_ns = -1 WHERE source = 'codex';",
       )?,
       Some(10) => tx.execute_batch("ALTER TABLE records RENAME COLUMN service_tier TO tag;")?,
+      // v11 cached incomplete Hermes totals and Antigravity summary fields.
+      // Reparse those sources on their next scan, preserving all other warm files.
+      Some(11) => tx.execute_batch("UPDATE files SET file_mtime_ns = -1 WHERE source IN ('hermes', 'antigravity');")?,
       _ => return Ok(()),
     }
     tx.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)?;
@@ -1656,6 +1660,26 @@ CREATE TABLE records (
     assert_eq!(record_id(&db.conn, "codex-call"), codex_id);
     assert_eq!(db.file_stamps_for("codex").unwrap().get(codex), Some(&stamp(1)));
     assert_eq!(db.load_active_for_file("codex", codex).unwrap(), vec![fast, ultrafast]);
+  }
+
+  #[test]
+  fn migrates_v11_and_reparses_only_hermes_and_antigravity() {
+    let mut db = cache();
+    let file = Path::new("source-file");
+    for source in [Source::Hermes, Source::Antigravity, Source::Codex] {
+      let mut row = record("session", 1, 10);
+      row.source = source;
+      db.upsert_file(file, stamp(1), source.as_str(), &parsed([("call", row)]))
+        .unwrap();
+    }
+    db.conn.pragma_update(None, "user_version", 11).unwrap();
+    CacheDb::migrate_recent(&mut db.conn).unwrap();
+    assert!(!CacheDb::needs_recreate(&db.conn).unwrap());
+    for source in ["hermes", "antigravity"] {
+      assert_ne!(db.file_stamps_for(source).unwrap().get(file), Some(&stamp(1)));
+    }
+    assert_eq!(db.file_stamps_for("codex").unwrap().get(file), Some(&stamp(1)));
+    assert_eq!(count(&db.conn, "records"), 3);
   }
 
   #[test]

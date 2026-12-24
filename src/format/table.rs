@@ -14,7 +14,13 @@ pub struct TableOpts {
 
 pub fn render_table(aggs: &[Aggregate], dims: &[GroupDim], opts: &TableOpts) -> String {
   let model = build_table_model(aggs, dims, opts);
-  let widths = measure_widths(&model);
+  let mut widths = measure_widths(&model);
+  for (idx, dim) in dims.iter().enumerate() {
+    if *dim == GroupDim::Session {
+      let prefix = distinct_prefix_len(aggs.iter().map(|agg| agg.keys[idx].as_str()), 14);
+      widths[idx] = widths[idx].min(prefix + 1); // Leave room for the ellipsis.
+    }
+  }
   let fitted = fit_table(model, widths, opts.fit_width);
   render_fitted_table(&fitted, opts.use_color)
 }
@@ -67,9 +73,11 @@ fn build_table_model(aggs: &[Aggregate], dims: &[GroupDim], opts: &TableOpts) ->
   } else {
     Vec::new()
   };
+  let cost_per_width = distinct_prefix_len(cost_per_columns.iter().map(String::as_str), 10);
   for key in &cost_per_columns {
-    headers.push(Col::num(&short_cost_per_header(key)));
-    columns.push(ColumnLayout::optional_stat(short_cost_per_header(key), 65));
+    let label = key.chars().take(cost_per_width).collect::<String>();
+    headers.push(Col::num(&label));
+    columns.push(ColumnLayout::optional_stat(label, 65));
   }
 
   let mut totals = TableTotals::default();
@@ -923,8 +931,16 @@ fn top_cost_per_columns(aggs: &[Aggregate]) -> Vec<String> {
   items.into_iter().take(3).map(|(key, _)| key).collect()
 }
 
-fn short_cost_per_header(key: &str) -> String {
-  key.chars().take(10).collect()
+// IDs can share a long prefix, especially timestamp-based session IDs. In
+// sorted order the longest matching prefix occurs between adjacent values.
+fn distinct_prefix_len<'a>(keys: impl Iterator<Item = &'a str>, minimum: usize) -> usize {
+  let mut keys = keys.collect::<Vec<_>>();
+  keys.sort_unstable();
+  keys.dedup();
+  keys.windows(2).fold(minimum, |width, pair| {
+    let common = pair[0].chars().zip(pair[1].chars()).take_while(|(a, b)| a == b).count();
+    width.max(common + 1)
+  })
 }
 
 fn avg_den(a: &Aggregate, avg: Option<AvgBy>) -> u64 {
@@ -1049,6 +1065,21 @@ mod tests {
 
   fn render_test_table(aggs: &[Aggregate], dims: &[GroupDim], fit_width: Option<usize>) -> String {
     render_table(aggs, dims, &opts(true, None, Unit::Tokens, false, fit_width))
+  }
+
+  #[test]
+  fn session_labels_and_cost_headers_keep_distinct_prefixes() {
+    let one = "20260725_123431_321abc";
+    let two = "20260725_123432_456def";
+    let mut first = aggregate(&[one]);
+    first.cost_per.insert(one.into(), 1.0);
+    first.cost_per.insert(two.into(), 2.0);
+    let table = render_test_table(&[first, aggregate(&[two])], &[GroupDim::Session], None);
+    let header = table.lines().next().unwrap();
+    for prefix in ["20260725_123431", "20260725_123432"] {
+      assert!(header.contains(prefix), "{table}");
+      assert!(table.contains(&format!("{prefix}…")), "{table}");
+    }
   }
 
   #[test]
