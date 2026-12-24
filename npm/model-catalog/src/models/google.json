@@ -63,6 +63,18 @@
   "gemini-3.5-flash": {
     "vendor": "google"
   },
+  "gemini-4-argon": {
+    "vendor": "google"
+  },
+  "gemini-4-carbon": {
+    "vendor": "google"
+  },
+  "gemini-4-hydrogen": {
+    "vendor": "google"
+  },
+  "gemini-4-neon": {
+    "vendor": "google"
+  },
   "gemini-embedding-001": {
     "vendor": "google"
   },

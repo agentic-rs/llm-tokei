@@ -1628,25 +1628,33 @@ fn antigravity_default_discovery_scans_desktop_and_cli_roots_with_summaries() {
       .expect("seed cli summaries");
   }
 
-  let out = Command::new(bin())
-    .env("HOME", &fake_home)
-    .env_remove("ANTIGRAVITY_HOME")
-    .env("XDG_CACHE_HOME", &cache_home)
-    .args([
-      "--source",
-      "antigravity",
-      "--group-by",
-      "project,model",
-      "--format",
-      "json",
-    ])
-    .output()
-    .expect("run dual-root antigravity report");
-  let _ = std::fs::remove_dir_all(fake_home);
-  let _ = std::fs::remove_dir_all(cache_home);
-  assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+  // A duplicate ID in the preferred root must not hide the usable CLI log.
+  let empty = app_dir.join("brain/cli-conv/.system_generated/logs");
+  std::fs::create_dir_all(&empty).unwrap();
+  std::fs::write(empty.join("transcript.jsonl"), "").unwrap();
 
-  let rows: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+  let report = |no_cache: bool| {
+    let mut cmd = Command::new(bin());
+    cmd
+      .env("HOME", &fake_home)
+      .env_remove("ANTIGRAVITY_HOME")
+      .env("XDG_CACHE_HOME", &cache_home)
+      .args([
+        "--source",
+        "antigravity",
+        "--group-by",
+        "project,model",
+        "--format",
+        "json",
+      ]);
+    if no_cache {
+      cmd.arg("--no-cache");
+    }
+    let out = cmd.output().expect("run dual-root antigravity report");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("valid json")
+  };
+  let rows = report(false);
   let arr = rows.as_array().expect("rows");
   assert_eq!(arr.len(), 1);
   let row = &arr[0];
@@ -1659,6 +1667,79 @@ fn antigravity_default_discovery_scans_desktop_and_cli_roots_with_summaries() {
   assert_eq!(row["root_sessions"], 2);
   assert_eq!(row["sub_agent_sessions"], 1);
   assert_eq!(row["sessions"], 3);
+
+  // Leave the transcript untouched while changing only the summary database.
+  let db = rusqlite::Connection::open(app_dir.join("conversation_summaries.db")).unwrap();
+  db.execute(
+    "DELETE FROM conversation_summaries WHERE conversation_id = 'sub-conv'",
+    [],
+  )
+  .unwrap();
+  drop(db);
+  let warm = report(false);
+  assert_eq!(warm, report(true));
+  let detached = warm
+    .as_array()
+    .unwrap()
+    .iter()
+    .find(|r| r["keys"]["project"] == "-")
+    .unwrap();
+  assert_eq!(detached["sub_agent_sessions"], 0);
+  assert_eq!(detached["total"], 540);
+  std::fs::remove_dir_all(fake_home).unwrap();
+  std::fs::remove_dir_all(cache_home).unwrap();
+}
+
+#[test]
+fn hermes_partial_details_and_similar_session_ids_survive_cache_reuse() {
+  let (mut cmd, cache_home) = isolated_cmd("hermes-partial");
+  std::fs::create_dir_all(&cache_home).unwrap();
+  let path = cache_home.join("state.db");
+  let db = rusqlite::Connection::open(&path).unwrap();
+  db.execute_batch(
+    "CREATE TABLE sessions (
+       id TEXT PRIMARY KEY, source TEXT, started_at REAL, model TEXT,
+       input_tokens INTEGER, output_tokens INTEGER, api_call_count INTEGER
+     );
+     CREATE TABLE session_model_usage (
+       session_id TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER, api_call_count INTEGER
+     );
+     INSERT INTO sessions VALUES
+       ('20260725_123431_321abc', 'cli', 1785000000, 'main', 1200, 340, 4),
+       ('20260725_123432_456def', 'subagent', 1785000001, 'main', 40, 10, 1);
+     INSERT INTO session_model_usage VALUES
+       ('20260725_123431_321abc', 'other', 200, 40, 1);",
+  )
+  .unwrap();
+  drop(db);
+  cmd
+    .args([
+      "--source",
+      "hermes",
+      "--format",
+      "json",
+      "--group-by",
+      "session",
+      "--hermes-dir",
+    ])
+    .arg(&path);
+  let report = |cmd: &mut Command| {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).unwrap()
+  };
+  let rows = report(&mut cmd);
+  assert_eq!(rows, report(&mut cmd));
+  assert_eq!(rows, report(cmd.arg("--no-cache")));
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0]["keys"]["session"], "20260725_123431_321abc");
+  assert_eq!(rows[0]["total"], 1540);
+  assert_eq!(rows[0]["calls"], 4);
+  assert_eq!(rows[1]["keys"]["session"], "20260725_123432_456def");
+  assert_eq!(rows[1]["sessions"], 1);
+  assert_eq!(rows[1]["sub_agent_sessions"], 1);
+  assert_eq!(rows[1]["root_sessions"], 0);
+  std::fs::remove_dir_all(cache_home).unwrap();
 }
 
 #[test]
@@ -1896,7 +1977,7 @@ fn antigravity_session_fixtures_report_exact_usage() {
   assert_eq!(
     rows,
     [
-      "rewound-steps, example app, anthropic, claude-opus-5-5 | 2026-11-20 in=750 read=400 write=50 out=120 think=20 calls=1 rounds=1 sub=0",
+      "rewound-steps, example app, anthropic, claude-opus-5.5 | 2026-11-20 in=750 read=400 write=50 out=120 think=20 calls=1 rounds=1 sub=0",
       "rewound-steps, example app, google, gemini-4-carbon | 2026-11-20 in=7620 read=6500 write=0 out=420 think=0 calls=3 rounds=1 sub=0",
       "subagent, example app, google, gemini-4-neon | 2026-11-20 in=500 read=400 write=0 out=40 think=0 calls=1 rounds=1 sub=1",
       "truncated-line, -, google, gemini-4-carbon | 2026-11-20 in=150 read=50 write=0 out=25 think=0 calls=1 rounds=1 sub=0",

@@ -5,7 +5,7 @@ import { getModel, listModels, listModelsDevSources, resolveModel } from "../dis
 
 test("loads the complete vendor-split catalog", () => {
   const models = listModels();
-  assert.equal(models.length, 250);
+  assert.equal(models.length, 256);
   assert.deepEqual([...new Set(models.map((model) => model.vendor))].sort(), [
     "alibaba",
     "anthropic",
@@ -44,6 +44,9 @@ test("reports normalization separately from alias resolution", () => {
 test("resolves current official models.dev aliases exactly", () => {
   for (const [model, canonicalName] of [
     ["claude-opus-4-5-20251101", "claude-opus-4.5"],
+    ["claude-opus-5-5", "claude-opus-5.5"],
+    ["gemini-4-carbon", "gemini-4-carbon"],
+    ["gemini-4-neon", "gemini-4-neon"],
     ["gemini-3.1-pro-preview", "gemini-3.1-pro"],
     ["gpt-4o-2024-08-06", "gpt-4o"],
     ["gpt-5.3-chat-latest", "gpt-5.3-chat"],

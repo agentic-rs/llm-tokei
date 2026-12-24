@@ -44,6 +44,15 @@
   "claude-opus-4.8": {
     "provider": "anthropic"
   },
+  "claude-opus-5": {
+    "provider": "anthropic"
+  },
+  "claude-opus-5.5": {
+    "provider": "anthropic",
+    "aliases": [
+      "claude-opus-5-5"
+    ]
+  },
   "claude-sonnet-4": {
     "provider": "anthropic",
     "aliases": [
@@ -120,6 +129,18 @@
     ]
   },
   "gemini-3.5-flash": {
+    "provider": "google"
+  },
+  "gemini-4-argon": {
+    "provider": "google"
+  },
+  "gemini-4-carbon": {
+    "provider": "google"
+  },
+  "gemini-4-hydrogen": {
+    "provider": "google"
+  },
+  "gemini-4-neon": {
     "provider": "google"
   },
   "gemini-embedding-001": {
