@@ -43,10 +43,11 @@ CREATE TABLE messages (
   timestamp REAL NOT NULL
 );
 
--- Two primary models and one compression call in the same session.
+-- Hermes stores the two primary routes in the session counters.
+-- Compression is separate and appears only in the detailed usage.
 INSERT INTO sessions VALUES
   ('hermes-root', 'tui', 'openai/gpt-6.2-sol', NULL, 1785000000.0, 1785000100.0,
-   5, 1300, 370, 500, 50, 140, '/workspace/example', 'openrouter', '', 0.01, NULL, 'Example root');
+   4, 1200, 340, 500, 50, 140, '/workspace/example', 'openrouter', '', 0.01, NULL, 'Example root');
 INSERT INTO session_model_usage VALUES
   ('hermes-root', 'openai/gpt-6.2-sol', 'openrouter', '', '', '',
    3, 1000, 300, 500, 50, 100, 0.01, 0, 1785000002.0, 1785000080.0),

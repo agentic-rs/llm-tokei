@@ -59,6 +59,19 @@ impl HermesSource {
       }
     }
 
+    // A profile may link to the default store or to another profile. Prefer
+    // the first path in discovery order and read each database only once.
+    let mut seen = HashSet::new();
+    files.retain(|path| {
+      #[cfg(unix)]
+      let identity = {
+        use std::os::unix::fs::MetadataExt;
+        path.metadata().map(|meta| (meta.dev(), meta.ino()))
+      };
+      #[cfg(not(unix))]
+      let identity = path.canonicalize();
+      identity.map_or(true, |key| seen.insert(key))
+    });
     files
   }
 
@@ -72,60 +85,36 @@ impl HermesSource {
       return Ok(ParsedUsageFile::new(true, Vec::new()));
     }
 
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
       .with_context(|| format!("opening Hermes state database {}", path.display()))?;
-    let _ = conn.busy_timeout(Duration::from_millis(1000));
-
+    db.busy_timeout(Duration::from_millis(1000))?;
+    // Keep session totals, route details and user turns on the same SQLite snapshot.
+    let conn = db.transaction()?;
     if !table_exists(&conn, "sessions")? {
       return Ok(ParsedUsageFile::new(true, Vec::new()));
     }
 
-    let sessions = load_sessions(&conn)?;
+    let mut sessions = load_sessions(&conn)?;
     let user_rounds = load_user_round_counts(&conn);
 
     let mut complete = true;
     let mut records = Vec::new();
-    let mut covered_sessions = HashSet::new();
 
     if table_exists(&conn, "session_model_usage")? {
       let cols = table_columns(&conn, "session_model_usage")?;
       let sql = format!(
-        "SELECT \
-           {}, {}, {}, {}, {}, {}, \
-           {}, {}, {}, {}, {}, {}, \
-           {}, {}, {}, {} \
+        "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {} \
          FROM session_model_usage \
-         ORDER BY session_id, \
-                  CASE WHEN {} = '' THEN 0 ELSE 1 END, \
-                  COALESCE({}, {}, 0.0), \
-                  model",
+         ORDER BY session_id, task <> '', COALESCE(first_seen, last_seen, 0.0), model",
         col_expr(&cols, "session_id", "''"),
         col_expr(&cols, "model", "''"),
         col_expr(&cols, "billing_provider", "''"),
         col_expr(&cols, "billing_base_url", "''"),
         col_expr(&cols, "billing_mode", "''"),
         col_expr(&cols, "task", "''"),
-        col_expr(&cols, "api_call_count", "0"),
-        col_expr(&cols, "input_tokens", "0"),
-        col_expr(&cols, "output_tokens", "0"),
-        col_expr(&cols, "cache_read_tokens", "0"),
-        col_expr(&cols, "cache_write_tokens", "0"),
-        col_expr(&cols, "reasoning_tokens", "0"),
-        col_expr(&cols, "estimated_cost_usd", "NULL"),
-        col_expr(&cols, "actual_cost_usd", "NULL"),
+        UsageCounts::columns(&cols),
         col_expr(&cols, "first_seen", "NULL"),
         col_expr(&cols, "last_seen", "NULL"),
-        if cols.contains("task") { "task" } else { "''" },
-        if cols.contains("first_seen") {
-          "first_seen"
-        } else {
-          "NULL"
-        },
-        if cols.contains("last_seen") {
-          "last_seen"
-        } else {
-          "NULL"
-        },
       );
 
       let mut stmt = conn.prepare(&sql)?;
@@ -137,16 +126,9 @@ impl HermesSource {
           billing_base_url: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
           billing_mode: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
           task: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-          api_call_count: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-          input_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-          output_tokens: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
-          cache_read_tokens: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
-          cache_write_tokens: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-          reasoning_tokens: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-          estimated_cost_usd: row.get::<_, Option<f64>>(12)?,
-          actual_cost_usd: row.get::<_, Option<f64>>(13)?,
-          first_seen: row.get::<_, Option<f64>>(14)?,
-          last_seen: row.get::<_, Option<f64>>(15)?,
+          usage: UsageCounts::from_row(row)?,
+          first_seen: row.get("first_seen")?,
+          last_seen: row.get("last_seen")?,
         })
       })?;
 
@@ -158,134 +140,43 @@ impl HermesSource {
             continue;
           }
         };
-        if row.session_id.trim().is_empty() {
+        if row.session_id.trim().is_empty() || row.usage.is_empty() {
           continue;
         }
-        covered_sessions.insert(row.session_id.clone());
-
-        let prompt = u64_from_sql(row.input_tokens);
-        let raw_output = u64_from_sql(row.output_tokens);
-        let reasoning = u64_from_sql(row.reasoning_tokens).min(raw_output);
-        let completion = raw_output.saturating_sub(reasoning);
-        let cache_read = u64_from_sql(row.cache_read_tokens);
-        let cache_write = u64_from_sql(row.cache_write_tokens);
-        let has_tokens = prompt > 0 || completion > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0;
-        if !has_tokens && row.api_call_count <= 0 {
-          continue;
+        // Hermes includes per-turn voice routes in the session counters.
+        // Separate work such as compression, vision and titles is detail-only.
+        if is_session_usage(row.task.trim()) {
+          if let Some(session) = sessions.get_mut(&row.session_id) {
+            session.usage.subtract(&row.usage);
+          }
         }
-        let calls = u64_from_sql(row.api_call_count).max(1);
-
         let meta = sessions.get(&row.session_id);
-        let is_compaction = row.task == "compression";
-
-        let ts = row
-          .last_seen
-          .and_then(secs_to_dt)
-          .or_else(|| row.first_seen.and_then(secs_to_dt))
-          .or_else(|| meta.and_then(|m| m.ended_at).and_then(secs_to_dt))
-          .or_else(|| meta.and_then(|m| m.started_at).and_then(secs_to_dt))
-          .unwrap_or_else(epoch_zero);
-
-        let provider = non_empty(&row.billing_provider).or_else(|| meta.and_then(|m| m.billing_provider.clone()));
-        let raw_model = non_empty(&row.model).or_else(|| meta.and_then(|m| m.model.clone()));
-        let raw_mode = non_empty(&row.billing_mode).or_else(|| meta.and_then(|m| m.billing_mode.clone()));
-        let (model, mode) = normalize_hermes_model(provider.as_deref(), raw_model, raw_mode);
-        let agent = non_empty(&row.task);
-        let cost_embedded = select_embedded_cost(row.actual_cost_usd, row.estimated_cost_usd);
-        let origin_key = smu_origin_key(
-          &row.model,
-          &row.billing_provider,
-          &row.billing_base_url,
-          &row.billing_mode,
-          &row.task,
-        );
-
         records.push(ParsedUsageRecord {
-          origin_key,
-          record: build_usage_record(
-            &row.session_id,
-            meta,
-            provider,
-            model,
-            mode,
-            agent,
-            ts,
-            prompt,
-            completion,
-            reasoning,
-            cache_read,
-            cache_write,
-            is_compaction,
-            0,
-            calls,
-            cost_embedded,
-          ),
+          origin_key: row.origin_key(),
+          record: row.into_record(meta),
         });
       }
-      distribute_session_rounds(&mut records, &user_rounds);
     }
 
-    // Fallback for older Hermes sessions that carry token totals on `sessions`
-    // without corresponding `session_model_usage` rows.
-    let mut session_ids: Vec<&String> = sessions.keys().collect();
-    session_ids.sort_unstable();
-    for session_id in session_ids {
-      if covered_sessions.contains(session_id) {
-        continue;
-      }
-      let meta = &sessions[session_id];
-      let prompt = u64_from_sql(meta.input_tokens);
-      let raw_output = u64_from_sql(meta.output_tokens);
-      let reasoning = u64_from_sql(meta.reasoning_tokens).min(raw_output);
-      let completion = raw_output.saturating_sub(reasoning);
-      let cache_read = u64_from_sql(meta.cache_read_tokens);
-      let cache_write = u64_from_sql(meta.cache_write_tokens);
-      let has_tokens = prompt > 0 || completion > 0 || reasoning > 0 || cache_read > 0 || cache_write > 0;
-      if !has_tokens && meta.api_call_count <= 0 {
-        continue;
-      }
-      let calls = u64_from_sql(meta.api_call_count).max(1);
-      let rounds = user_rounds
-        .get(session_id)
-        .copied()
-        .filter(|count| *count > 0)
-        .unwrap_or(1)
-        .min(calls);
-      let ts = meta
-        .ended_at
-        .and_then(secs_to_dt)
-        .or_else(|| meta.started_at.and_then(secs_to_dt))
-        .unwrap_or_else(epoch_zero);
-      let cost_embedded = select_embedded_cost(meta.actual_cost_usd, meta.estimated_cost_usd);
-      let (model, mode) = normalize_hermes_model(
-        meta.billing_provider.as_deref(),
-        meta.model.clone(),
-        meta.billing_mode.clone(),
-      );
-
+    // Older stores and absolute counter updates can have partial or no
+    // per-model detail. Attribute only the uncovered usage to the session route.
+    let mut remaining: Vec<_> = sessions
+      .into_iter()
+      .filter(|(_, meta)| !meta.usage.is_empty())
+      .collect();
+    remaining.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (session_id, meta) in remaining {
       records.push(ParsedUsageRecord {
-        origin_key: "session-aggregate".to_string(),
-        record: build_usage_record(
+        origin_key: format!("session-aggregate:{session_id}"),
+        record: ModelUsageRow {
           session_id,
-          Some(meta),
-          meta.billing_provider.clone(),
-          model,
-          mode,
-          None,
-          ts,
-          prompt,
-          completion,
-          reasoning,
-          cache_read,
-          cache_write,
-          false,
-          rounds,
-          calls,
-          cost_embedded,
-        ),
+          usage: meta.usage,
+          ..Default::default()
+        }
+        .into_record(Some(&meta)),
       });
     }
-
+    distribute_session_rounds(&mut records, &user_rounds);
     Ok(ParsedUsageFile::new(complete, records))
   }
 }
@@ -324,16 +215,88 @@ struct SessionMeta {
   billing_mode: Option<String>,
   started_at: Option<f64>,
   ended_at: Option<f64>,
-  api_call_count: i64,
-  input_tokens: i64,
-  output_tokens: i64,
-  cache_read_tokens: i64,
-  cache_write_tokens: i64,
-  reasoning_tokens: i64,
-  estimated_cost_usd: Option<f64>,
-  actual_cost_usd: Option<f64>,
+  usage: UsageCounts,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct UsageCounts {
+  calls: u64,
+  input: u64,
+  output: u64,
+  cache_read: u64,
+  cache_write: u64,
+  reasoning: u64,
+  cost: Option<f64>,
+}
+
+impl UsageCounts {
+  fn columns(cols: &HashSet<String>) -> String {
+    [
+      "api_call_count",
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "cache_write_tokens",
+      "reasoning_tokens",
+      "estimated_cost_usd",
+      "actual_cost_usd",
+    ]
+    .iter()
+    .map(|name| col_expr(cols, name, "NULL"))
+    .collect::<Vec<_>>()
+    .join(", ")
+  }
+
+  fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    let count = |name: &str| {
+      row
+        .get::<_, Option<i64>>(name)
+        .map(|v| u64_from_sql(v.unwrap_or_default()))
+    };
+    let mut usage = Self {
+      calls: 0,
+      input: count("input_tokens")?,
+      output: count("output_tokens")?,
+      cache_read: count("cache_read_tokens")?,
+      cache_write: count("cache_write_tokens")?,
+      reasoning: count("reasoning_tokens")?,
+      cost: select_embedded_cost(row.get("actual_cost_usd")?, row.get("estimated_cost_usd")?),
+    };
+    // Legacy schemas lack a count. A stored zero is meaningful for advisor subtotals.
+    usage.calls = match row.get::<_, Option<i64>>("api_call_count")? {
+      Some(n) => u64_from_sql(n),
+      None => u64::from(usage.has_tokens()),
+    };
+    Ok(usage)
+  }
+
+  fn has_tokens(&self) -> bool {
+    self.input > 0 || self.output > 0 || self.cache_read > 0 || self.cache_write > 0
+  }
+
+  fn is_empty(&self) -> bool {
+    self.calls == 0 && !self.has_tokens() && self.cost.is_none()
+  }
+
+  fn subtract(&mut self, detail: &Self) {
+    self.calls = self.calls.saturating_sub(detail.calls);
+    self.input = self.input.saturating_sub(detail.input);
+    self.output = self.output.saturating_sub(detail.output);
+    self.cache_read = self.cache_read.saturating_sub(detail.cache_read);
+    self.cache_write = self.cache_write.saturating_sub(detail.cache_write);
+    self.reasoning = self.reasoning.saturating_sub(detail.reasoning);
+    if let Some(cost) = detail.cost {
+      // Avoid creating a cost-only record from floating-point cancellation.
+      self.cost = self.cost.map(|total| total - cost).filter(|&v| v > 1e-12);
+    }
+  }
+}
+
+fn is_session_usage(task: &str) -> bool {
+  matches!(task, "" | "voice_chat")
+}
+
+#[derive(Default)]
 struct ModelUsageRow {
   session_id: String,
   model: String,
@@ -341,77 +304,137 @@ struct ModelUsageRow {
   billing_base_url: String,
   billing_mode: String,
   task: String,
-  api_call_count: i64,
-  input_tokens: i64,
-  output_tokens: i64,
-  cache_read_tokens: i64,
-  cache_write_tokens: i64,
-  reasoning_tokens: i64,
-  estimated_cost_usd: Option<f64>,
-  actual_cost_usd: Option<f64>,
+  usage: UsageCounts,
   first_seen: Option<f64>,
   last_seen: Option<f64>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_usage_record(
-  session_id: &str,
-  meta: Option<&SessionMeta>,
-  provider: Option<String>,
-  model: Option<String>,
-  mode: Option<String>,
-  agent: Option<String>,
-  ts: DateTime<Utc>,
-  prompt: u64,
-  completion: u64,
-  reasoning: u64,
-  cache_read: u64,
-  cache_write: u64,
-  is_compaction: bool,
-  rounds: u64,
-  calls: u64,
-  cost_embedded: Option<f64>,
-) -> UsageRecord {
-  UsageRecord {
-    source: Source::Hermes,
-    session_id: session_id.to_string(),
-    session_kind: meta.map_or(SessionKind::Root, |m| m.session_kind),
-    parent_session_id: meta.and_then(|m| m.parent_session_id.clone()),
-    session_title: meta.and_then(|m| m.title.clone()),
-    project_cwd: meta.and_then(|m| m.cwd.clone()),
-    project_name: None,
-    provider,
-    model,
-    service_tier: None,
-    ts,
-    prompt,
-    completion,
-    input_bytes: 0,
-    output_bytes: 0,
-    input_estimated: false,
-    output_estimated: false,
-    input_bytes_estimated: true,
-    output_bytes_estimated: true,
-    reasoning,
-    cache_read,
-    cache_write,
-    total_direct: None,
-    mode,
-    agent,
-    is_compaction,
-    rounds,
-    calls,
-    cost_embedded,
+impl ModelUsageRow {
+  fn origin_key(&self) -> String {
+    // The entire primary key identifies a row, even across sessions on the same route.
+    let mut key = String::from("smu");
+    for part in [
+      &self.session_id,
+      &self.model,
+      &self.billing_provider,
+      &self.billing_base_url,
+      &self.billing_mode,
+      &self.task,
+    ] {
+      use std::fmt::Write;
+      write!(key, ":{}:{part}", part.len()).expect("writing to a string");
+    }
+    key
   }
+
+  fn into_record(self, meta: Option<&SessionMeta>) -> UsageRecord {
+    // Counters are cumulative. The start stays fixed as subsequent calls update last_seen.
+    let ts = self
+      .first_seen
+      .and_then(secs_to_dt)
+      .or_else(|| meta.and_then(|m| m.started_at).and_then(secs_to_dt))
+      .or_else(|| self.last_seen.and_then(secs_to_dt))
+      .or_else(|| meta.and_then(|m| m.ended_at).and_then(secs_to_dt))
+      .unwrap_or_else(epoch_zero);
+
+    let agent = non_empty(&self.task);
+    // Task-specific routes can use a different model or provider than the parent.
+    let route = meta.filter(|_| agent.is_none());
+    let provider = non_empty(&self.billing_provider).or_else(|| route.and_then(|m| m.billing_provider.clone()));
+    let raw_model = non_empty(&self.model).or_else(|| route.and_then(|m| m.model.clone()));
+    let raw_mode = non_empty(&self.billing_mode).or_else(|| route.and_then(|m| m.billing_mode.clone()));
+    let (model, mode) = normalize_hermes_model(provider.as_deref(), raw_model, raw_mode);
+    let reasoning = self.usage.reasoning.min(self.usage.output);
+    UsageRecord {
+      source: Source::Hermes,
+      session_id: self.session_id,
+      session_kind: meta.map_or(SessionKind::Root, |m| m.session_kind),
+      parent_session_id: meta.and_then(|m| m.parent_session_id.clone()),
+      session_title: meta.and_then(|m| m.title.clone()),
+      project_cwd: meta.and_then(|m| m.cwd.clone()),
+      project_name: None,
+      provider,
+      model,
+      service_tier: None,
+      ts,
+      prompt: self.usage.input,
+      completion: self.usage.output - reasoning,
+      input_bytes: 0,
+      output_bytes: 0,
+      input_estimated: false,
+      output_estimated: false,
+      input_bytes_estimated: true,
+      output_bytes_estimated: true,
+      reasoning,
+      cache_read: self.usage.cache_read,
+      cache_write: self.usage.cache_write,
+      total_direct: None,
+      mode,
+      is_compaction: agent.as_deref() == Some("compression"),
+      agent,
+      rounds: 0,
+      calls: self.usage.calls,
+      cost_embedded: self.usage.cost,
+    }
+  }
+}
+
+fn session_lineage(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SessionKind, Option<String>)> {
+  let text = |name: &str| row.get_ref(name).map(|value| value.as_str().unwrap_or_default().trim());
+  let source = text("source")?;
+  let subagent = source.eq_ignore_ascii_case("subagent") || text("created_source")?.eq_ignore_ascii_case("subagent");
+  let Some(parent) = non_empty(text("parent_session_id")?) else {
+    let kind = if subagent {
+      SessionKind::SubAgent
+    } else {
+      SessionKind::Root
+    };
+    return Ok((kind, None));
+  };
+
+  // A compression continuation can inherit the previous segment's markers.
+  // Only a marker naming the immediate parent describes this edge.
+  let config = serde_json::from_str::<serde_json::Value>(text("model_config")?).unwrap_or_default();
+  let marked = |key: &str| config[key].as_str() == Some(parent.as_str());
+  if marked("_branched_from") || marked("_reset_from") {
+    return Ok((SessionKind::Root, None));
+  }
+  if marked("_delegate_from") || subagent || source == "tool" {
+    return Ok((SessionKind::SubAgent, Some(parent)));
+  }
+
+  // Older stores lack explicit markers. A branch starts after the parent
+  // closed, and a reset keeps its non-empty gateway routing key.
+  let separate = match text("parent_end_reason")? {
+    "compression" => return Ok((SessionKind::Root, Some(parent))),
+    "branched" => row
+      .get::<_, Option<f64>>("started_at")?
+      .zip(row.get::<_, Option<f64>>("parent_ended_at")?)
+      .is_some_and(|(start, end)| start >= end),
+    "session_reset" | "session_switch" | "idle" | "daily" | "suspended" | "resume_pending_expired" => {
+      let key = text("session_key")?;
+      !key.is_empty() && key == text("parent_session_key")?
+    }
+    _ => false,
+  };
+  Ok(if separate {
+    (SessionKind::Root, None)
+  } else {
+    (SessionKind::SubAgent, Some(parent))
+  })
 }
 
 fn load_sessions(conn: &Connection) -> Result<HashMap<String, SessionMeta>> {
   let cols = table_columns(conn, "sessions")?;
   let sql = format!(
-    "SELECT \
+    "WITH normalized AS (SELECT \
        {}, {}, {}, {}, {}, {}, {}, {}, \
-       {}, {}, {}, {}, {}, {}, {}, {}, {}, {} \
-     FROM sessions",
+       {}, {}, {}, \
+       {}, {}, {}, {} \
+     FROM sessions) \
+     SELECT child.*, parent.end_reason AS parent_end_reason, parent.ended_at AS parent_ended_at, \
+            parent.session_key AS parent_session_key \
+     FROM normalized child LEFT JOIN normalized parent ON parent.id = child.parent_session_id",
     col_expr(&cols, "id", "''"),
     col_expr(&cols, "source", "''"),
     col_expr(&cols, "parent_session_id", "NULL"),
@@ -422,28 +445,19 @@ fn load_sessions(conn: &Connection) -> Result<HashMap<String, SessionMeta>> {
     col_expr(&cols, "billing_mode", "NULL"),
     col_expr(&cols, "started_at", "NULL"),
     col_expr(&cols, "ended_at", "NULL"),
-    col_expr(&cols, "api_call_count", "0"),
-    col_expr(&cols, "input_tokens", "0"),
-    col_expr(&cols, "output_tokens", "0"),
-    col_expr(&cols, "cache_read_tokens", "0"),
-    col_expr(&cols, "cache_write_tokens", "0"),
-    col_expr(&cols, "reasoning_tokens", "0"),
-    col_expr(&cols, "estimated_cost_usd", "NULL"),
-    col_expr(&cols, "actual_cost_usd", "NULL"),
+    UsageCounts::columns(&cols),
+    col_expr(&cols, "model_config", "NULL"),
+    col_expr(&cols, "created_source", "NULL"),
+    col_expr(&cols, "end_reason", "NULL"),
+    col_expr(&cols, "session_key", "NULL"),
   );
 
   let mut stmt = conn.prepare(&sql)?;
   let rows = stmt.query_map([], |row| {
     let id = row.get::<_, Option<String>>(0)?.unwrap_or_default();
-    let session_source = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-    let parent_session_id = row.get::<_, Option<String>>(2)?.and_then(|value| non_empty(&value));
-    let is_subagent = parent_session_id.is_some() || session_source.trim().eq_ignore_ascii_case("subagent");
+    let (session_kind, parent_session_id) = session_lineage(row)?;
     let meta = SessionMeta {
-      session_kind: if is_subagent {
-        SessionKind::SubAgent
-      } else {
-        SessionKind::Root
-      },
+      session_kind,
       parent_session_id,
       title: row.get::<_, Option<String>>(3)?.and_then(|v| non_empty(&v)),
       cwd: row.get::<_, Option<String>>(4)?.and_then(|v| non_empty(&v)),
@@ -452,14 +466,7 @@ fn load_sessions(conn: &Connection) -> Result<HashMap<String, SessionMeta>> {
       billing_mode: row.get::<_, Option<String>>(7)?.and_then(|v| non_empty(&v)),
       started_at: row.get::<_, Option<f64>>(8)?,
       ended_at: row.get::<_, Option<f64>>(9)?,
-      api_call_count: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
-      input_tokens: row.get::<_, Option<i64>>(11)?.unwrap_or(0),
-      output_tokens: row.get::<_, Option<i64>>(12)?.unwrap_or(0),
-      cache_read_tokens: row.get::<_, Option<i64>>(13)?.unwrap_or(0),
-      cache_write_tokens: row.get::<_, Option<i64>>(14)?.unwrap_or(0),
-      reasoning_tokens: row.get::<_, Option<i64>>(15)?.unwrap_or(0),
-      estimated_cost_usd: row.get::<_, Option<f64>>(16)?,
-      actual_cost_usd: row.get::<_, Option<f64>>(17)?,
+      usage: UsageCounts::from_row(row)?,
     };
     Ok((id, meta))
   })?;
@@ -521,25 +528,14 @@ fn col_expr(cols: &HashSet<String>, name: &str, fallback: &str) -> String {
   }
 }
 
-fn smu_origin_key(model: &str, provider: &str, base_url: &str, mode: &str, task: &str) -> String {
-  format!(
-    "smu:{}:{model}:{}:{provider}:{}:{base_url}:{}:{mode}:{}:{task}",
-    model.len(),
-    provider.len(),
-    base_url.len(),
-    mode.len(),
-    task.len()
-  )
-}
-
-/// Distribute each session's user round count across its primary (`task == ""`)
+/// Distribute each session's user round count across its primary and voice
 /// model-usage rows in proportion to `calls` so multi-model sessions neither
 /// assign `rounds > calls` to the first model nor starve subsequent models of
 /// rounds.
 fn distribute_session_rounds(records: &mut [ParsedUsageRecord], user_rounds: &HashMap<String, u64>) {
   let mut by_session: HashMap<String, Vec<usize>> = HashMap::new();
   for (index, parsed) in records.iter().enumerate() {
-    if !parsed.record.is_compaction && parsed.record.agent.is_none() {
+    if is_session_usage(parsed.record.agent.as_deref().unwrap_or_default()) {
       by_session
         .entry(parsed.record.session_id.clone())
         .or_default()
@@ -848,5 +844,158 @@ mod tests {
     assert_eq!(parsed.records[2].record.rounds, 0);
 
     std::fs::remove_dir_all(root).expect("cleanup temp dir");
+  }
+
+  #[test]
+  fn reconciles_primary_and_voice_rows_without_absorbing_auxiliary_work() {
+    let root = temp_dir("reconcile");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("state.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+      "CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, model TEXT, billing_provider TEXT, billing_mode TEXT,
+        started_at REAL, ended_at REAL, api_call_count INTEGER, input_tokens INTEGER,
+        output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER, estimated_cost_usd REAL
+      );
+      CREATE TABLE session_model_usage (
+        session_id TEXT, model TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+        output_tokens INTEGER, reasoning_tokens INTEGER, cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER, estimated_cost_usd REAL, first_seen REAL, last_seen REAL
+      );
+      CREATE TABLE messages (session_id TEXT, role TEXT);
+      INSERT INTO messages VALUES ('s', 'user'), ('s','user');
+      INSERT INTO sessions VALUES
+        ('s', 'main', 'openai', 'chat', 100, 200000, 4, 1200, 340, 60, 100, 50, 1.5);
+      INSERT INTO session_model_usage VALUES
+        ('s', 'helper', 'compression', 1, 100, 30, 5, 10, 0, 0.2, 130, 140);",
+    )
+    .unwrap();
+
+    let parse = || HermesSource::parse_cache_file(&path).unwrap().into_usage_records();
+    let initial = parse();
+    assert_eq!(initial.len(), 2);
+    let helper = initial.iter().find(|r| r.is_compaction).unwrap();
+    assert_eq!((helper.provider.as_deref(), helper.mode.as_deref()), (None, None));
+    assert_eq!((helper.calls, helper.rounds), (1, 0));
+    let main = initial.iter().find(|r| !r.is_compaction).unwrap();
+    assert_eq!(
+      (main.prompt, main.display_output(), main.calls, main.rounds),
+      (1200, 340, 4, 2)
+    );
+    assert_eq!(main.cost_embedded, Some(1.5));
+    assert_eq!(main.ts.timestamp(), 100);
+
+    // The route details cover only part of the session counters. The voice
+    // route is a user turn, while the advisor subtotal adds no calls.
+    db.execute_batch(
+      "INSERT INTO session_model_usage VALUES
+        ('s', 'second', '', 1, 200, 40, 10, 20, 10, 0.25, 120, 100000),
+        ('s', 'voice', 'voice_chat', 1, 300, 50, 10, 30, 10, 0.25, NULL, 150),
+        ('s', 'advisor', '', 0, 100, 10, 0, 0, 0, 0, 140, 160);",
+    )
+    .unwrap();
+    let rows = parse();
+    let by_model = |name: &str| rows.iter().find(|r| r.model.as_deref() == Some(name)).unwrap();
+    let main = by_model("main");
+    assert_eq!((main.prompt, main.completion, main.reasoning), (600, 200, 40));
+    assert_eq!((main.cache_read, main.cache_write, main.calls), (50, 30, 2));
+    assert_eq!(main.cost_embedded, Some(1.0));
+    assert_eq!(by_model("second").ts.timestamp(), 120);
+    assert_eq!(by_model("voice").ts.timestamp(), 100);
+    assert_eq!((by_model("advisor").calls, by_model("advisor").rounds), (0, 0));
+    assert_eq!(rows.iter().map(|r| r.calls).sum::<u64>(), 5);
+    assert_eq!(rows.iter().map(|r| r.rounds).sum::<u64>(), 2);
+    assert_eq!(rows.iter().map(UsageRecord::total).sum::<u64>(), 1830);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn preserves_cost_adjustments_without_inventing_calls() {
+    let root = temp_dir("cost-adjustments");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("state.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+      "CREATE TABLE sessions (id TEXT PRIMARY KEY, model TEXT, input_tokens INTEGER, actual_cost_usd REAL);
+       CREATE TABLE session_model_usage (session_id TEXT, model TEXT, input_tokens INTEGER, actual_cost_usd REAL);
+       INSERT INTO sessions VALUES ('s', 'main', 20, 0.75), ('t', 'main', 20, 0.1 + 0.2);
+       INSERT INTO session_model_usage VALUES ('s', 'other', 20, 0.5), ('t', 'other', 20, 0.3);",
+    )
+    .unwrap();
+    drop(db);
+    let rows = HermesSource::parse_file(&path).unwrap().unwrap();
+    assert_eq!(rows.len(), 3);
+    let adjustment = rows.iter().find(|r| r.model.as_deref() == Some("main")).unwrap();
+    assert_eq!(adjustment.session_id, "s");
+    assert_eq!(adjustment.cost_embedded, Some(0.25));
+    assert_eq!((adjustment.total(), adjustment.calls, adjustment.rounds), (0, 0, 0));
+    assert_eq!(rows.iter().map(|r| r.calls).sum::<u64>(), 2);
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
+  fn classifies_hermes_parent_edges_using_current_and_legacy_metadata() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+      r#"
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, model_config TEXT,
+        started_at REAL, ended_at REAL, end_reason TEXT, session_key TEXT
+      );
+      INSERT INTO sessions VALUES
+        ('root', 'cli', NULL, NULL, 1, 10, 'compression', NULL),
+        ('continuation', 'cli', 'root', NULL, 10, NULL, NULL, NULL),
+        ('worker', 'cli', 'root', '{"_delegate_from":"root"}', 3, NULL, NULL, NULL),
+        ('other-worker', 'subagent', 'root', NULL, 4, NULL, NULL, NULL),
+        ('branch', 'cli', 'root', '{"_branched_from":"root"}', 5, 12, 'compression', NULL),
+        ('continued-branch', 'cli', 'branch', '{"_branched_from":"root"}', 12, NULL, NULL, NULL),
+        ('reset', 'cli', 'root', '{"_reset_from":"root"}', 11, NULL, NULL, NULL),
+        ('old', 'cli', NULL, NULL, 1, 10, 'branched', NULL),
+        ('old-branch', 'cli', 'old', 'invalid', 10, NULL, NULL, NULL),
+        ('old-worker', 'cli', 'old', NULL, 2, NULL, NULL, NULL),
+        ('gateway', 'gateway', NULL, NULL, 1, 10, 'session_reset', 'chat'),
+        ('old-reset', 'gateway', 'gateway', NULL, 12, NULL, NULL, 'chat'),
+        ('gateway-worker', 'gateway', 'gateway', NULL, 3, NULL, NULL, 'different');
+      "#,
+    )
+    .unwrap();
+    let sessions = load_sessions(&db).unwrap();
+    for (id, kind, parent) in [
+      ("continuation", SessionKind::Root, Some("root")),
+      ("worker", SessionKind::SubAgent, Some("root")),
+      ("other-worker", SessionKind::SubAgent, Some("root")),
+      ("branch", SessionKind::Root, None),
+      ("continued-branch", SessionKind::Root, Some("branch")),
+      ("reset", SessionKind::Root, None),
+      ("old-branch", SessionKind::Root, None),
+      ("old-worker", SessionKind::SubAgent, Some("old")),
+      ("old-reset", SessionKind::Root, None),
+      ("gateway-worker", SessionKind::SubAgent, Some("gateway")),
+    ] {
+      let meta = &sessions[id];
+      assert_eq!(meta.session_kind, kind, "{id}");
+      assert_eq!(meta.parent_session_id.as_deref(), parent, "{id}");
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn linked_profiles_share_one_database() {
+    let root = temp_dir("linked-profiles");
+    let profiles = root.join("profiles");
+    let db = root.join("state.db");
+    for name in ["alpha", "beta", "independent"] {
+      std::fs::create_dir_all(profiles.join(name)).unwrap();
+    }
+    std::fs::write(&db, b"").unwrap();
+    std::os::unix::fs::symlink(&db, profiles.join("alpha/state.db")).unwrap();
+    std::fs::hard_link(&db, profiles.join("beta/state.db")).unwrap();
+    let independent = profiles.join("independent/state.db");
+    std::fs::write(&independent, b"").unwrap();
+    assert_eq!(HermesSource::new(root.clone()).discover_files(), [db, independent]);
+    std::fs::remove_dir_all(root).unwrap();
   }
 }
