@@ -130,7 +130,7 @@ Available dimensions:
 | `tier` | Selected Codex service tier when known |
 | `project` | Project name or cwd basename |
 | `date` | Date bucket label |
-| `session` | Session ID, shortened in tables |
+| `session` | Full session ID in grouping and JSON, shortened for display in tables |
 
 Examples:
 
@@ -623,9 +623,14 @@ llm-tokei --source antigravity --antigravity-dir /path/to/brain
 Antigravity stores per-conversation logs at
 `<conversation-id>/.system_generated/logs/transcript.jsonl` alongside
 `transcript_full.jsonl` and fixed-size `chunks/` shards. `llm-tokei` reads only
-the compact `transcript.jsonl` files so turns are counted once. When a sibling
-`conversation_summaries.db` is present, it is opened read-only to attach
-workspace paths, session titles, and sub-agent parent links.
+the compact `transcript.jsonl` files. When Desktop and CLI share a conversation
+ID, it picks the copy with more steps that report token usage. Ties favor a
+complete JSONL file, then Desktop. If the copies diverge, steps unique to the
+other copy are omitted. Use `--antigravity-dir` to select a specific copy.
+
+Each scan reads the selected copy's `conversation_summaries.db` when available.
+Workspace paths, session titles, and sub-agent parent links can change even
+when the transcript comes from cache.
 
 `PLANNER_RESPONSE` steps provide uncached `input_tokens`, `cache_read_tokens`,
 and `output_tokens`. `CHECKPOINT` steps with non-zero token counts are recorded
@@ -648,16 +653,22 @@ llm-tokei --source hermes --hermes-dir /path/to/hermes
 ```
 
 Hermes stores session state in `<root>/state.db` and named profiles under
-`<root>/profiles/<profile>/state.db`. Pre-update backup snapshots and auxiliary
-databases (`kanban.db`, `projects.db`, `cron/executions.db`) are skipped. All
-SQLite connections are opened read-only and cached with WAL-aware stamps.
+`<root>/profiles/<profile>/state.db`. Linked profiles that point to the same
+database are read once. The scanner skips backups and auxiliary databases,
+opens SQLite read-only, and checks the write-ahead log for changes.
 
-Per-model usage is read from `session_model_usage` and joined with `sessions`
-metadata (including sub-agent parent links and working directories), falling
-back to `sessions` aggregates when `session_model_usage` has no rows for a
-session. Hermes includes `reasoning_tokens` inside `output_tokens`, so
-`llm-tokei` separates reasoning from visible completion without counting it
-twice.
+`llm-tokei` compares primary and `voice_chat` rows in `session_model_usage`
+with the totals in `sessions`. Any remaining usage goes to the session model.
+Auxiliary tasks such as compression and title generation count separately.
+An explicit zero call count stays zero. Reasoning tokens are already included
+in `output_tokens` and count once. A parent link can also describe a branch,
+reset, or compression continuation, so these links alone do not establish
+that a session is a sub-agent.
+
+Hermes stores cumulative counters. Date filters, grouping, and historical
+pricing use each model row's `first_seen`, falling back to the session start.
+Remaining session usage goes to the session start. For sessions spanning
+multiple days, the database cannot tell us how to split these totals by call.
 
 ## Cache
 

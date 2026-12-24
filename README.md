@@ -139,14 +139,14 @@ DeepSeek Harness support reads its default Zstandard-compressed session logs
 and diagnostic plaintext JSONL logs. Usage samples are deduplicated using
 DSH's last-sample-per-step semantics.
 
-Antigravity support reads compact Desktop and CLI `transcript.jsonl` logs while
-skipping chunked and uncompacted duplicate copies, normalizing planner
-reasoning-effort suffixes, and joining workspace paths and sub-agent lineage
-from `conversation_summaries.db` when available.
+Antigravity support selects one compact `transcript.jsonl` per conversation
+across Desktop and CLI, normalizes planner reasoning-effort suffixes, and
+refreshes workspace paths and sub-agent links from `conversation_summaries.db`
+on each scan.
 
-Hermes support opens the default and named-profile `state.db` SQLite files
-read-only with WAL-aware cache stamps, separating `reasoning_tokens` from
-`output_tokens` without double-counting.
+Hermes support reads the default and named-profile `state.db` files read-only,
+reconciles partial model records with session totals, and counts auxiliary
+tasks such as compression separately.
 
 ## Learn More
 
